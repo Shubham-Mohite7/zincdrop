@@ -22,6 +22,7 @@ fi
 cargo run --bin uniffi-bindgen generate \
     --library "$HOST_LIB" \
     --language kotlin \
+    --no-format \
     --out-dir "$BINDINGS_DIR"
 
 echo "Done. Native library placed in $JNI_DIR/arm64-v8a/"

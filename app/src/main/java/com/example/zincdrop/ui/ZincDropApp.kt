@@ -62,6 +62,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,6 +75,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.zincdrop.engine.EngineBridge
+import com.example.zincdrop.engine.EngineProgress
 import com.example.zincdrop.model.PairingPayload
 import com.example.zincdrop.p2p.P2pState
 import com.example.zincdrop.p2p.WifiDirectController
@@ -82,6 +85,7 @@ import com.example.zincdrop.qr.QrCodeGenerator
 import com.example.zincdrop.ui.theme.ZincGreen
 import com.example.zincdrop.ui.theme.ZincOrange
 import com.example.zincdrop.ui.theme.ZincRed
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 private enum class ZincTab(val label: String, val icon: ImageVector) {
@@ -99,8 +103,12 @@ private data class SelectedFile(
 @Composable
 fun ZincDropApp() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val p2pController = remember { WifiDirectController(context) }
+    val engineBridge = remember { EngineBridge(context) }
     val p2pState by p2pController.state.collectAsState()
+    val engineProgress by engineBridge.progress.collectAsState()
+    val pendingOffer by engineBridge.pendingOffer.collectAsState()
 
     var currentTab by remember { mutableStateOf(ZincTab.Transfer) }
     var permissionTick by remember { mutableIntStateOf(0) }
@@ -109,14 +117,12 @@ fun ZincDropApp() {
     var showScanner by remember { mutableStateOf(false) }
     var activeQrPayload by remember { mutableStateOf<PairingPayload?>(null) }
     var activeQrBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var activeSessionKey by remember { mutableStateOf<ByteArray?>(null) }
     var selectedFiles by remember { mutableStateOf<List<SelectedFile>>(emptyList()) }
 
     var streams by remember { mutableIntStateOf(2) }
     var chunkSizeMb by remember { mutableIntStateOf(2) }
     var encrypted by remember { mutableStateOf(true) }
-    var measuredMbps by remember { mutableStateOf<Double?>(null) }
-    var speedStatus by remember { mutableStateOf("Ready for memory-to-memory test") }
-    var speedProgress by remember { mutableStateOf(0f) }
 
     val missingPermissions = remember(permissionTick) {
         PermissionHelper.missingPermissions(context)
@@ -171,6 +177,7 @@ fun ZincDropApp() {
                 when (tab) {
                     ZincTab.Transfer -> TransferScreen(
                         p2pState = p2pState,
+                        engineProgress = engineProgress,
                         missingPermissions = missingPermissions.map { it.title to it.rationale },
                         deniedNote = deniedPermissionNote,
                         onRequestPermissions = {
@@ -181,14 +188,46 @@ fun ZincDropApp() {
                         onStartReceive = {
                             val payload = PairingPayload.generateRandom()
                             activeQrPayload = payload
+                            activeSessionKey = payload.sessionKey
                             activeQrBitmap = QrCodeGenerator.generate(payload.encodeToQr())
                             p2pController.createReceiverGroup(payload)
+                            scope.launch {
+                                engineBridge.receiveFiles(
+                                    port = payload.port,
+                                    sessionKey = payload.sessionKey,
+                                    streams = streams,
+                                    chunkSizeMb = chunkSizeMb,
+                                )
+                            }
                         },
                         onOpenScanner = { showScanner = true },
                         onPickFiles = { filePickerLauncher.launch(arrayOf("*/*")) },
+                        onSendFiles = {
+                            val key = activeSessionKey ?: activeQrPayload?.sessionKey
+                            val peerIp = when (val s = p2pState) {
+                                is P2pState.Connected -> s.groupOwnerIp
+                                is P2pState.GroupReady -> s.groupOwnerIp
+                                else -> "192.168.49.1"
+                            }
+                            if (key != null && selectedFiles.isNotEmpty()) {
+                                scope.launch {
+                                    engineBridge.sendFiles(
+                                        peerAddr = peerIp,
+                                        port = PairingPayload.DEFAULT_PORT,
+                                        sessionKey = key,
+                                        files = selectedFiles.map { Triple(it.uri, it.name, it.sizeBytes) },
+                                        streams = streams,
+                                        chunkSizeMb = chunkSizeMb,
+                                    )
+                                }
+                            }
+                        },
+                        onCancelTransfer = { engineBridge.cancel() },
                         onDisconnect = {
+                            engineBridge.cancel()
                             activeQrPayload = null
                             activeQrBitmap = null
+                            activeSessionKey = null
                             p2pController.disconnect()
                         },
                         selectedFiles = selectedFiles,
@@ -200,20 +239,44 @@ fun ZincDropApp() {
                         streams = streams,
                         chunkSizeMb = chunkSizeMb,
                         encrypted = encrypted,
-                        measuredMbps = measuredMbps,
-                        progress = speedProgress,
-                        statusText = speedStatus,
+                        measuredMbps = engineProgress.mbPerSec.takeIf { it > 0.0 },
+                        progress = if (engineProgress.totalBytes > 0L) {
+                            (engineProgress.bytesTransferred.toFloat() / engineProgress.totalBytes.toFloat()).coerceIn(0f, 1f)
+                        } else if (engineProgress.active) 0.1f else 0f,
+                        statusText = engineProgress.status,
                         onStreamsChange = { streams = it },
                         onChunkSizeChange = { chunkSizeMb = it },
                         onEncryptedChange = { encrypted = it },
                         onRunServer = {
-                            speedStatus = "Waiting for peer on port ${PairingPayload.DEFAULT_PORT} ($streams streams, ${chunkSizeMb} MB chunks)..."
-                            speedProgress = 0.08f
+                            val key = activeSessionKey ?: PairingPayload.generateRandom().sessionKey.also { activeSessionKey = it }
+                            scope.launch {
+                                engineBridge.hostSpeedTest(
+                                    port = PairingPayload.DEFAULT_PORT,
+                                    sessionKey = key,
+                                    streams = streams,
+                                    chunkSizeMb = chunkSizeMb,
+                                    encrypted = encrypted,
+                                )
+                            }
                         },
                         onRunClient = {
-                            speedStatus = "Run build-rust.sh to compile libzincdrop_core.so and execute live TCP speed test."
-                            measuredMbps = null
-                            speedProgress = 0f
+                            val key = activeSessionKey ?: PairingPayload.generateRandom().sessionKey.also { activeSessionKey = it }
+                            val peerIp = when (val s = p2pState) {
+                                is P2pState.Connected -> s.groupOwnerIp
+                                is P2pState.GroupReady -> s.groupOwnerIp
+                                else -> "192.168.49.1"
+                            }
+                            scope.launch {
+                                engineBridge.runSpeedTest(
+                                    peerAddr = peerIp,
+                                    port = PairingPayload.DEFAULT_PORT,
+                                    sessionKey = key,
+                                    totalMb = 64L,
+                                    streams = streams,
+                                    chunkSizeMb = chunkSizeMb,
+                                    encrypted = encrypted,
+                                )
+                            }
                         },
                     )
 
@@ -322,6 +385,7 @@ fun ZincDropApp() {
                         val parsed = PairingPayload.decodeFromQr(raw)
                         if (parsed != null) {
                             showScanner = false
+                            activeSessionKey = parsed.sessionKey
                             p2pController.joinGroup(parsed)
                         }
                     }
@@ -330,6 +394,55 @@ fun ZincDropApp() {
             confirmButton = {
                 TextButton(onClick = { showScanner = false }) {
                     Text("Cancel")
+                }
+            },
+        )
+    }
+
+    pendingOffer?.let { offer ->
+        val totalSize = offer.files.sumOf { it.size.toLong() }
+        AlertDialog(
+            onDismissRequest = { engineBridge.respondToOffer(false) },
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(28.dp),
+            title = {
+                Text("Incoming Transfer", style = MaterialTheme.typography.titleLarge)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "${offer.files.size} file(s)  |  ${formatBytes(totalSize)}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    offer.files.take(6).forEach { f ->
+                        Text(
+                            "${f.relativePath} (${formatBytes(f.size.toLong())})",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        "No files are written until you accept. All chunks are encrypted with AES-256-GCM and verified with BLAKE3.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { engineBridge.respondToOffer(false) }) {
+                    Text("Decline", color = ZincRed)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { engineBridge.respondToOffer(true) },
+                    shape = CircleShape,
+                ) {
+                    Text("Accept")
                 }
             },
         )
@@ -388,12 +501,15 @@ private fun TopHeader(p2pState: P2pState) {
 @Composable
 private fun TransferScreen(
     p2pState: P2pState,
+    engineProgress: EngineProgress,
     missingPermissions: List<Pair<String, String>>,
     deniedNote: String?,
     onRequestPermissions: () -> Unit,
     onStartReceive: () -> Unit,
     onOpenScanner: () -> Unit,
     onPickFiles: () -> Unit,
+    onSendFiles: () -> Unit,
+    onCancelTransfer: () -> Unit,
     onDisconnect: () -> Unit,
     selectedFiles: List<SelectedFile>,
     onClearFiles: () -> Unit,
@@ -514,10 +630,54 @@ private fun TransferScreen(
                         )
                     }
                 }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     TextButton(onClick = onClearFiles) {
                         Text("Clear")
                     }
+                    Button(
+                        onClick = onSendFiles,
+                        shape = CircleShape,
+                        enabled = !engineProgress.active,
+                    ) {
+                        Text("Send Selected")
+                    }
+                }
+            }
+        }
+
+        if (engineProgress.active || engineProgress.bytesTransferred > 0L) {
+            AppleCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        engineProgress.status,
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (engineProgress.active) {
+                        TextButton(onClick = onCancelTransfer) {
+                            Text("Stop", color = ZincRed)
+                        }
+                    }
+                }
+                if (engineProgress.totalBytes > 0L) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        progress = {
+                            (engineProgress.bytesTransferred.toFloat() / engineProgress.totalBytes.toFloat()).coerceIn(0f, 1f)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(CircleShape),
+                    )
                 }
             }
         }
