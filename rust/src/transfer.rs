@@ -55,7 +55,7 @@ pub struct TransferSummary {
 unsafe fn file_from_raw_fd(fd: i32) -> Result<File, ZincError> {
     if fd < 0 {
         return Err(ZincError::InvalidArgument {
-            message: format!("invalid file descriptor: {fd}"),
+            reason: format!("invalid file descriptor: {fd}"),
         });
     }
     Ok(File::from_raw_fd(fd))
@@ -95,7 +95,7 @@ pub async fn send_files(
     let (_streams, chunk_size) = validate_tuning(streams, chunk_size_bytes)?;
     if outgoing.is_empty() {
         return Err(ZincError::InvalidArgument {
-            message: "no files provided".into(),
+            reason: "no files provided".into(),
         });
     }
 
@@ -139,7 +139,7 @@ pub async fn send_files(
         FrameType::TransferReject => return Err(ZincError::Rejected),
         _ => {
             return Err(ZincError::Protocol {
-                message: "expected TransferAccept or TransferReject".into(),
+                reason: "expected TransferAccept or TransferReject".into(),
             })
         }
     }
@@ -274,7 +274,7 @@ pub async fn send_files(
     let ack = read_frame(&mut socket, Some(&rx_cipher), &mut control_buf).await?;
     if ack.frame_type != FrameType::TransferDone {
         return Err(ZincError::Protocol {
-            message: "expected TransferDone ack from receiver".into(),
+            reason: "expected TransferDone ack from receiver".into(),
         });
     }
 
@@ -317,7 +317,7 @@ where
     let offer_header = read_frame(&mut socket, Some(&rx_cipher), &mut frame_buf).await?;
     if offer_header.frame_type != FrameType::TransferOffer {
         return Err(ZincError::Protocol {
-            message: "expected TransferOffer frame".into(),
+            reason: "expected TransferOffer frame".into(),
         });
     }
 
@@ -338,7 +338,7 @@ where
     let accepted = tokio::task::spawn_blocking(move || consent_fn(ui_offers))
         .await
         .map_err(|e| ZincError::Io {
-            message: e.to_string(),
+            reason: e.to_string(),
         })?;
 
     if accepted.is_empty() {
@@ -402,7 +402,7 @@ where
             FrameType::ChunkData => {
                 if frame_buf.len() < 8 {
                     return Err(ZincError::Protocol {
-                        message: "truncated chunk header".into(),
+                        reason: "truncated chunk header".into(),
                     });
                 }
                 let file_index = u32::from_be_bytes(frame_buf[0..4].try_into().unwrap());
@@ -424,7 +424,7 @@ where
             }
             _ => {
                 return Err(ZincError::Protocol {
-                    message: "unexpected frame during receive".into(),
+                    reason: "unexpected frame during receive".into(),
                 });
             }
         }

@@ -26,7 +26,7 @@ pub fn generate_session_key() -> Result<Vec<u8>, ZincError> {
     let rng = SystemRandom::new();
     let mut key = vec![0u8; SESSION_KEY_LEN];
     rng.fill(&mut key).map_err(|_| ZincError::Crypto {
-        message: "failed to generate random session key".into(),
+        reason: "failed to generate random session key".into(),
     })?;
     Ok(key)
 }
@@ -39,7 +39,7 @@ pub fn derive_stream_key(
 ) -> Result<[u8; SESSION_KEY_LEN], ZincError> {
     if session_key.len() != SESSION_KEY_LEN {
         return Err(ZincError::InvalidArgument {
-            message: format!("session key must be {SESSION_KEY_LEN} bytes"),
+            reason: format!("session key must be {SESSION_KEY_LEN} bytes"),
         });
     }
 
@@ -50,12 +50,12 @@ pub fn derive_stream_key(
     let okm = prk
         .expand(&info, Aes256KeyLen)
         .map_err(|_| ZincError::Crypto {
-            message: "HKDF expand failed".into(),
+            reason: "HKDF expand failed".into(),
         })?;
 
     let mut out = [0u8; SESSION_KEY_LEN];
     okm.fill(&mut out).map_err(|_| ZincError::Crypto {
-        message: "HKDF fill failed".into(),
+        reason: "HKDF fill failed".into(),
     })?;
     Ok(out)
 }
@@ -76,7 +76,7 @@ impl StreamCipher {
     ) -> Result<Self, ZincError> {
         let raw = derive_stream_key(session_key, stream_id, direction)?;
         let unbound = UnboundKey::new(&AES_256_GCM, &raw).map_err(|_| ZincError::Crypto {
-            message: "invalid AES-256-GCM key".into(),
+            reason: "invalid AES-256-GCM key".into(),
         })?;
         Ok(Self {
             key: LessSafeKey::new(unbound),
@@ -89,7 +89,7 @@ impl StreamCipher {
     fn next_nonce(&mut self) -> Result<[u8; NONCE_LEN], ZincError> {
         if self.counter == u64::MAX {
             return Err(ZincError::Crypto {
-                message: "nonce counter exhausted".into(),
+                reason: "nonce counter exhausted".into(),
             });
         }
         let seq = self.counter;
@@ -105,7 +105,7 @@ impl StreamCipher {
         self.key
             .seal_in_place_append_tag(nonce, Aad::from(aad), buf)
             .map_err(|_| ZincError::Crypto {
-                message: "AES-256-GCM seal failed".into(),
+                reason: "AES-256-GCM seal failed".into(),
             })?;
         Ok(seq)
     }
@@ -122,7 +122,7 @@ impl StreamCipher {
         self.key
             .open_in_place(nonce, Aad::from(aad), buf)
             .map_err(|_| ZincError::Crypto {
-                message: "AES-256-GCM authentication failed".into(),
+                reason: "AES-256-GCM authentication failed".into(),
             })
     }
 }

@@ -101,7 +101,7 @@ pub fn start_speed_test_server(
     let addr: SocketAddr = format!("{bind_addr}:{port}")
         .parse()
         .map_err(|_| ZincError::InvalidArgument {
-            message: format!("invalid bind address: {bind_addr}:{port}"),
+            reason: format!("invalid bind address: {bind_addr}:{port}"),
         })?;
     let cancel = reset_cancel_flag();
     let cb = Arc::new(move |sent, total, mbps| {
@@ -132,7 +132,7 @@ pub fn run_speed_test_client(
     let addr: SocketAddr = format!("{peer_addr}:{port}")
         .parse()
         .map_err(|_| ZincError::InvalidArgument {
-            message: format!("invalid peer address: {peer_addr}:{port}"),
+            reason: format!("invalid peer address: {peer_addr}:{port}"),
         })?;
     let cancel = reset_cancel_flag();
     let cb = Arc::new(move |sent, total, mbps| {
@@ -164,7 +164,7 @@ pub fn send_files_with_fds(
     let addr: SocketAddr = format!("{peer_addr}:{port}")
         .parse()
         .map_err(|_| ZincError::InvalidArgument {
-            message: format!("invalid peer address: {peer_addr}:{port}"),
+            reason: format!("invalid peer address: {peer_addr}:{port}"),
         })?;
     let cancel = reset_cancel_flag();
     let cb = Arc::new(move |sent, total, mbps| {
@@ -197,7 +197,7 @@ pub fn receive_files_with_fds(
     let addr: SocketAddr = format!("{bind_addr}:{port}")
         .parse()
         .map_err(|_| ZincError::InvalidArgument {
-            message: format!("invalid bind address: {bind_addr}:{port}"),
+            reason: format!("invalid bind address: {bind_addr}:{port}"),
         })?;
     let cancel = reset_cancel_flag();
     let cb = Arc::new(move |sent, total, mbps| {

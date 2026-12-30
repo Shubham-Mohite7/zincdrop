@@ -115,7 +115,7 @@ pub async fn run_server(
                     }
                     _ => {
                         return Err(ZincError::Protocol {
-                            message: "unexpected frame during speed test".into(),
+                            reason: "unexpected frame during speed test".into(),
                         });
                     }
                 }
@@ -126,7 +126,7 @@ pub async fn run_server(
 
     while let Some(res) = tasks.join_next().await {
         res.map_err(|e| ZincError::Io {
-            message: e.to_string(),
+            reason: e.to_string(),
         })??;
     }
 
@@ -163,7 +163,7 @@ pub async fn run_client(
     let (streams, chunk_size) = validate_tuning(streams, chunk_size_bytes)?;
     if total_bytes == 0 {
         return Err(ZincError::InvalidArgument {
-            message: "total_bytes must be greater than zero".into(),
+            reason: "total_bytes must be greater than zero".into(),
         });
     }
 
@@ -260,7 +260,7 @@ pub async fn run_client(
             let ack_header = read_frame(&mut socket, reply_cipher.as_ref(), &mut ack_buf).await?;
             if ack_header.frame_type != FrameType::SpeedTestDone {
                 return Err(ZincError::Protocol {
-                    message: "expected SpeedTestDone acknowledgement".into(),
+                    reason: "expected SpeedTestDone acknowledgement".into(),
                 });
             }
             Ok::<(), ZincError>(())
@@ -269,7 +269,7 @@ pub async fn run_client(
 
     while let Some(res) = tasks.join_next().await {
         res.map_err(|e| ZincError::Io {
-            message: e.to_string(),
+            reason: e.to_string(),
         })??;
     }
 
