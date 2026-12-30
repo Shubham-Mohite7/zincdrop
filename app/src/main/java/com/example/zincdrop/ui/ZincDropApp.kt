@@ -77,6 +77,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.zincdrop.engine.EngineBridge
 import com.example.zincdrop.engine.EngineProgress
+import com.example.zincdrop.engine.PeerTarget
+import com.example.zincdrop.engine.StreamBenchmarkResult
 import com.example.zincdrop.model.PairingPayload
 import com.example.zincdrop.p2p.P2pState
 import com.example.zincdrop.p2p.WifiDirectController
@@ -123,6 +125,9 @@ fun ZincDropApp() {
     var streams by remember { mutableIntStateOf(2) }
     var chunkSizeMb by remember { mutableIntStateOf(2) }
     var encrypted by remember { mutableStateOf(true) }
+    var sweepResults by remember { mutableStateOf<List<StreamBenchmarkResult>>(emptyList()) }
+    var peerTargets by remember { mutableStateOf<List<PeerTarget>>(emptyList()) }
+    var selectedFolderUri by remember { mutableStateOf<Uri?>(null) }
 
     val missingPermissions = remember(permissionTick) {
         PermissionHelper.missingPermissions(context)
@@ -156,6 +161,12 @@ fun ZincDropApp() {
             }
             SelectedFile(uri, name, size)
         }
+    }
+
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        selectedFolderUri = treeUri
     }
 
     Box(
@@ -232,6 +243,46 @@ fun ZincDropApp() {
                         },
                         selectedFiles = selectedFiles,
                         onClearFiles = { selectedFiles = emptyList() },
+                        selectedFolderUri = selectedFolderUri,
+                        onPickFolder = { folderPickerLauncher.launch(null) },
+                        onSyncFolder = {
+                            val key = activeSessionKey ?: activeQrPayload?.sessionKey
+                            val folder = selectedFolderUri
+                            val peerIp = when (val s = p2pState) {
+                                is P2pState.Connected -> s.groupOwnerIp
+                                is P2pState.GroupReady -> s.groupOwnerIp
+                                else -> "192.168.49.1"
+                            }
+                            if (key != null && folder != null) {
+                                scope.launch {
+                                    engineBridge.syncFolder(
+                                        peerAddr = peerIp,
+                                        port = PairingPayload.DEFAULT_PORT,
+                                        sessionKey = key,
+                                        treeUri = folder,
+                                        streams = streams,
+                                        chunkSizeMb = chunkSizeMb,
+                                    )
+                                }
+                            }
+                        },
+                        peerTargets = peerTargets,
+                        onSendToAllPeers = {
+                            if (peerTargets.isNotEmpty() && selectedFiles.isNotEmpty()) {
+                                scope.launch {
+                                    engineBridge.sendToMany(
+                                        peers = peerTargets,
+                                        files = selectedFiles.map { Triple(it.uri, it.name, it.sizeBytes) },
+                                        streams = streams,
+                                        chunkSizeMb = chunkSizeMb,
+                                    ) { peerId, status ->
+                                        peerTargets = peerTargets.map { p ->
+                                            if (p.id == peerId) p.copy(status = status) else p
+                                        }
+                                    }
+                                }
+                            }
+                        },
                     )
 
                     ZincTab.Speed -> SpeedTestScreen(
@@ -244,6 +295,7 @@ fun ZincDropApp() {
                             (engineProgress.bytesTransferred.toFloat() / engineProgress.totalBytes.toFloat()).coerceIn(0f, 1f)
                         } else if (engineProgress.active) 0.1f else 0f,
                         statusText = engineProgress.status,
+                        sweepResults = sweepResults,
                         onStreamsChange = { streams = it },
                         onChunkSizeChange = { chunkSizeMb = it },
                         onEncryptedChange = { encrypted = it },
@@ -276,6 +328,27 @@ fun ZincDropApp() {
                                     chunkSizeMb = chunkSizeMb,
                                     encrypted = encrypted,
                                 )
+                            }
+                        },
+                        onRunSweep = {
+                            val key = activeSessionKey ?: PairingPayload.generateRandom().sessionKey.also { activeSessionKey = it }
+                            val peerIp = when (val s = p2pState) {
+                                is P2pState.Connected -> s.groupOwnerIp
+                                is P2pState.GroupReady -> s.groupOwnerIp
+                                else -> "192.168.49.1"
+                            }
+                            sweepResults = emptyList()
+                            scope.launch {
+                                engineBridge.runStreamSweep(
+                                    peerAddr = peerIp,
+                                    port = PairingPayload.DEFAULT_PORT,
+                                    sessionKey = key,
+                                    totalMb = 32L,
+                                    chunkSizeMb = chunkSizeMb,
+                                    encrypted = encrypted,
+                                ) { item ->
+                                    sweepResults = sweepResults + item
+                                }
                             }
                         },
                     )
@@ -386,6 +459,15 @@ fun ZincDropApp() {
                         if (parsed != null) {
                             showScanner = false
                             activeSessionKey = parsed.sessionKey
+                            if (peerTargets.none { it.name == parsed.networkName }) {
+                                peerTargets = peerTargets + PeerTarget(
+                                    id = parsed.networkName,
+                                    name = parsed.networkName,
+                                    ip = "192.168.49.1",
+                                    port = parsed.port,
+                                    sessionKey = parsed.sessionKey,
+                                )
+                            }
                             p2pController.joinGroup(parsed)
                         }
                     }
@@ -513,6 +595,11 @@ private fun TransferScreen(
     onDisconnect: () -> Unit,
     selectedFiles: List<SelectedFile>,
     onClearFiles: () -> Unit,
+    selectedFolderUri: Uri?,
+    onPickFolder: () -> Unit,
+    onSyncFolder: () -> Unit,
+    peerTargets: List<PeerTarget>,
+    onSendToAllPeers: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -682,6 +769,57 @@ private fun TransferScreen(
             }
         }
 
+        AppleCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Folder Sync", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        if (selectedFolderUri == null) "Pick a folder to sync with relative paths"
+                        else "Folder selected and ready",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onPickFolder, shape = CircleShape) {
+                        Text("Pick")
+                    }
+                    if (selectedFolderUri != null) {
+                        Button(onClick = onSyncFolder, shape = CircleShape, enabled = !engineProgress.active) {
+                            Text("Sync")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (peerTargets.size > 1) {
+            AppleCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("One-to-Many (${peerTargets.size} peers)", style = MaterialTheme.typography.titleMedium)
+                    Button(
+                        onClick = onSendToAllPeers,
+                        shape = CircleShape,
+                        enabled = selectedFiles.isNotEmpty() && !engineProgress.active,
+                    ) {
+                        Text("Send All")
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                peerTargets.forEach { peer ->
+                    InfoRow(peer.name, peer.status)
+                }
+            }
+        }
+
         if (missingPermissions.isNotEmpty()) {
             AppleCard {
                 Text("Permissions", style = MaterialTheme.typography.titleMedium)
@@ -746,11 +884,13 @@ private fun SpeedTestScreen(
     measuredMbps: Double?,
     progress: Float,
     statusText: String,
+    sweepResults: List<StreamBenchmarkResult>,
     onStreamsChange: (Int) -> Unit,
     onChunkSizeChange: (Int) -> Unit,
     onEncryptedChange: (Boolean) -> Unit,
     onRunServer: () -> Unit,
     onRunClient: () -> Unit,
+    onRunSweep: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -857,6 +997,48 @@ private fun SpeedTestScreen(
                 enabled = p2pState is P2pState.Connected || p2pState is P2pState.GroupReady || p2pState is P2pState.Idle,
             ) {
                 Text("Run Test")
+            }
+        }
+
+        OutlinedButton(
+            onClick = onRunSweep,
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+            shape = CircleShape,
+        ) {
+            Text("Compare 1, 2 & 4 Streams")
+        }
+
+        if (sweepResults.isNotEmpty()) {
+            val peak = sweepResults.maxOf { it.mbPerSec }.coerceAtLeast(1.0)
+            AppleCard {
+                Text("Stream Tuning Comparison", style = MaterialTheme.typography.titleMedium)
+                Spacer(modifier = Modifier.height(10.dp))
+                sweepResults.forEach { res ->
+                    Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                "${res.streams} ${if (res.streams == 1) "stream" else "streams"} (${res.chunkSizeMb} MB)",
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            Text(
+                                String.format(Locale.US, "%.1f MB/s", res.mbPerSec),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        LinearProgressIndicator(
+                            progress = { (res.mbPerSec / peak).toFloat().coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(CircleShape),
+                        )
+                    }
+                }
             }
         }
     }

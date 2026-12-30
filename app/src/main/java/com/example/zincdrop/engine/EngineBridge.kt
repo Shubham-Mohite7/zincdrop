@@ -269,6 +269,104 @@ class EngineBridge(private val context: Context) {
         _pendingOffer.value?.decision?.complete(accept)
     }
 
+    /**
+     * Phase 4 tuning sweep: compares 1, 2, and 4 parallel TCP streams with the selected chunk size.
+     */
+    suspend fun runStreamSweep(
+        peerAddr: String,
+        port: Int,
+        sessionKey: ByteArray,
+        totalMb: Long,
+        chunkSizeMb: Int,
+        encrypted: Boolean,
+        onStep: (StreamBenchmarkResult) -> Unit,
+    ): Result<List<StreamBenchmarkResult>> = withContext(Dispatchers.IO) {
+        val results = mutableListOf<StreamBenchmarkResult>()
+        for (streamCount in listOf(1, 2, 4)) {
+            val res = runSpeedTest(
+                peerAddr = peerAddr,
+                port = port,
+                sessionKey = sessionKey,
+                totalMb = totalMb,
+                streams = streamCount,
+                chunkSizeMb = chunkSizeMb,
+                encrypted = encrypted,
+            )
+            res.onSuccess { speed ->
+                val item = StreamBenchmarkResult(
+                    streams = streamCount,
+                    mbPerSec = speed.mbPerSec,
+                    durationMs = speed.durationMs.toLong(),
+                    chunkSizeMb = chunkSizeMb,
+                    encrypted = encrypted,
+                )
+                results += item
+                onStep(item)
+            }.onFailure { err ->
+                return@withContext Result.failure(err)
+            }
+        }
+        Result.success(results)
+    }
+
+    /**
+     * Phase 4 one-to-many sending: sends the selected files to each paired peer in sequence,
+     * reporting status updates per target.
+     */
+    suspend fun sendToMany(
+        peers: List<PeerTarget>,
+        files: List<Triple<Uri, String, Long>>,
+        streams: Int,
+        chunkSizeMb: Int,
+        onPeerStatus: (peerId: String, status: String) -> Unit,
+    ) {
+        for (peer in peers) {
+            onPeerStatus(peer.id, "Sending...")
+            val result = sendFiles(
+                peerAddr = peer.ip,
+                port = peer.port,
+                sessionKey = peer.sessionKey,
+                files = files,
+                streams = streams,
+                chunkSizeMb = chunkSizeMb,
+            )
+            result.onSuccess { summary ->
+                onPeerStatus(
+                    peer.id,
+                    String.format(Locale.US, "Done (%.1f MB/s)", summary.mbPerSec),
+                )
+            }.onFailure { err ->
+                onPeerStatus(peer.id, err.message ?: "Failed")
+            }
+        }
+    }
+
+    /**
+     * Phase 4 folder sync: scans an OpenDocumentTree URI and transfers all child files
+     * preserving sanitized relative paths through detachFd().
+     */
+    suspend fun syncFolder(
+        peerAddr: String,
+        port: Int,
+        sessionKey: ByteArray,
+        treeUri: Uri,
+        streams: Int,
+        chunkSizeMb: Int,
+    ): Result<TransferSummary> = withContext(Dispatchers.IO) {
+        val entries = FolderTreeScanner.scan(context, treeUri)
+        if (entries.isEmpty()) {
+            return@withContext Result.failure(IllegalStateException("Selected folder is empty"))
+        }
+        sendFiles(
+            peerAddr = peerAddr,
+            port = port,
+            sessionKey = sessionKey,
+            files = entries.map { Triple(it.uri, it.relativePath, it.sizeBytes) },
+            streams = streams,
+            chunkSizeMb = chunkSizeMb,
+        )
+    }
+
     fun cancel() {
         cancelActiveTransfer()
         _pendingOffer.value?.decision?.complete(false)
