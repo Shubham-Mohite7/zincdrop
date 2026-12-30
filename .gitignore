@@ -1,0 +1,29 @@
+# Gradle / Android
+.gradle/
+build/
+app/build/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+captures/
+.externalNativeBuild/
+.cxx/
+*.jks
+*.keystore
+
+# IDE
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# Rust
+rust/target/
+**/target/
+
+# Generated native outputs (rebuilt by cargo-ndk)
+app/src/main/jniLibs/
+app/src/main/java/uniffi/
