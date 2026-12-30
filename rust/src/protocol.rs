@@ -45,7 +45,7 @@ impl FrameType {
             23 => Ok(FrameType::TransferDone),
             255 => Ok(FrameType::Error),
             other => Err(ZincError::Protocol {
-                message: format!("unknown frame type: {other}"),
+                reason: format!("unknown frame type: {other}"),
             }),
         }
     }
@@ -65,12 +65,12 @@ pub struct FrameHeader {
 pub fn validate_tuning(streams: u8, chunk_size_bytes: u32) -> Result<(u8, usize), ZincError> {
     if !(MIN_STREAMS..=MAX_STREAMS).contains(&streams) {
         return Err(ZincError::InvalidArgument {
-            message: format!("streams must be between {MIN_STREAMS} and {MAX_STREAMS}"),
+            reason: format!("streams must be between {MIN_STREAMS} and {MAX_STREAMS}"),
         });
     }
     if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&chunk_size_bytes) {
         return Err(ZincError::InvalidArgument {
-            message: format!(
+            reason: format!(
                 "chunk size must be between {MIN_CHUNK_SIZE} and {MAX_CHUNK_SIZE} bytes"
             ),
         });
@@ -83,29 +83,29 @@ pub fn validate_tuning(streams: u8, chunk_size_bytes: u32) -> Result<(u8, usize)
 pub fn sanitize_relative_path(raw: &str) -> Result<String, ZincError> {
     if raw.is_empty() {
         return Err(ZincError::InvalidPath {
-            message: "empty path".into(),
+            reason: "empty path".into(),
         });
     }
     if raw.len() > MAX_FILENAME_BYTES * 4 {
         return Err(ZincError::InvalidPath {
-            message: "path too long".into(),
+            reason: "path too long".into(),
         });
     }
     if raw.contains('\0') || raw.contains('\\') || raw.starts_with('/') {
         return Err(ZincError::InvalidPath {
-            message: "forbidden characters or absolute path".into(),
+            reason: "forbidden characters or absolute path".into(),
         });
     }
     if raw.chars().any(|c| c.is_control()) {
         return Err(ZincError::InvalidPath {
-            message: "control character in path".into(),
+            reason: "control character in path".into(),
         });
     }
     // Reject Windows drive letter prefix such as "C:"
     let bytes = raw.as_bytes();
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         return Err(ZincError::InvalidPath {
-            message: "drive prefix not allowed".into(),
+            reason: "drive prefix not allowed".into(),
         });
     }
 
@@ -113,12 +113,12 @@ pub fn sanitize_relative_path(raw: &str) -> Result<String, ZincError> {
     for part in raw.split('/') {
         if part.is_empty() || part == "." || part == ".." {
             return Err(ZincError::InvalidPath {
-                message: format!("invalid path segment: {part:?}"),
+                reason: format!("invalid path segment: {part:?}"),
             });
         }
         if part.len() > MAX_FILENAME_BYTES {
             return Err(ZincError::InvalidPath {
-                message: "filename segment exceeds 255 bytes".into(),
+                reason: "filename segment exceeds 255 bytes".into(),
             });
         }
         clean_parts.push(part);
@@ -126,7 +126,7 @@ pub fn sanitize_relative_path(raw: &str) -> Result<String, ZincError> {
 
     if clean_parts.is_empty() {
         return Err(ZincError::InvalidPath {
-            message: "no valid path segments".into(),
+            reason: "no valid path segments".into(),
         });
     }
 
@@ -168,7 +168,7 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 
     if payload.len() > MAX_DATA_FRAME_BYTES + TAG_LEN {
         return Err(ZincError::Protocol {
-            message: format!("frame payload too large: {}", payload.len()),
+            reason: format!("frame payload too large: {}", payload.len()),
         });
     }
 
@@ -209,7 +209,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     };
     if (payload_len as usize) > max_len {
         return Err(ZincError::Protocol {
-            message: format!("incoming frame exceeds limit: {payload_len}"),
+            reason: format!("incoming frame exceeds limit: {payload_len}"),
         });
     }
 
@@ -221,14 +221,14 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     let is_encrypted = (flags & FLAG_ENCRYPTED) != 0;
     if is_encrypted {
         let c = cipher.ok_or_else(|| ZincError::Crypto {
-            message: "received encrypted frame without cipher".into(),
+            reason: "received encrypted frame without cipher".into(),
         })?;
         let aad = build_aad(PROTOCOL_VERSION, frame_type as u8, stream_id, 0);
         let plain_len = c.open_in_place(seq, &aad, buf)?.len();
         buf.truncate(plain_len);
     } else if cipher.is_some() {
         return Err(ZincError::Crypto {
-            message: "expected encrypted frame but received plaintext".into(),
+            reason: "expected encrypted frame but received plaintext".into(),
         });
     }
 
@@ -273,7 +273,7 @@ pub fn decode_offer(data: &[u8]) -> Result<(u8, u32, Vec<FileOfferEntry>), ZincE
     let take = |n: usize, pos: &mut usize| -> Result<&[u8], ZincError> {
         if *pos + n > data.len() {
             return Err(ZincError::Protocol {
-                message: "truncated transfer offer".into(),
+                reason: "truncated transfer offer".into(),
             });
         }
         let s = &data[*pos..*pos + n];
@@ -284,7 +284,7 @@ pub fn decode_offer(data: &[u8]) -> Result<(u8, u32, Vec<FileOfferEntry>), ZincE
     let version = u16::from_be_bytes(take(2, &mut pos)?.try_into().unwrap());
     if version != PROTOCOL_VERSION {
         return Err(ZincError::Protocol {
-            message: format!("unsupported protocol version {version}"),
+            reason: format!("unsupported protocol version {version}"),
         });
     }
     let streams = take(1, &mut pos)?[0];
@@ -293,7 +293,7 @@ pub fn decode_offer(data: &[u8]) -> Result<(u8, u32, Vec<FileOfferEntry>), ZincE
     let count = u32::from_be_bytes(take(4, &mut pos)?.try_into().unwrap()) as usize;
     if count > 100_000 {
         return Err(ZincError::Protocol {
-            message: "too many files in offer".into(),
+            reason: "too many files in offer".into(),
         });
     }
 
@@ -303,7 +303,7 @@ pub fn decode_offer(data: &[u8]) -> Result<(u8, u32, Vec<FileOfferEntry>), ZincE
         let name_len = u16::from_be_bytes(take(2, &mut pos)?.try_into().unwrap()) as usize;
         let name_raw = std::str::from_utf8(take(name_len, &mut pos)?).map_err(|_| {
             ZincError::InvalidPath {
-                message: "filename is not valid UTF-8".into(),
+                reason: "filename is not valid UTF-8".into(),
             }
         })?;
         let relative_path = sanitize_relative_path(name_raw)?;
@@ -311,7 +311,7 @@ pub fn decode_offer(data: &[u8]) -> Result<(u8, u32, Vec<FileOfferEntry>), ZincE
         let hash_len = u16::from_be_bytes(take(2, &mut pos)?.try_into().unwrap()) as usize;
         let hash_str = std::str::from_utf8(take(hash_len, &mut pos)?).map_err(|_| {
             ZincError::Protocol {
-                message: "hash is not valid UTF-8".into(),
+                reason: "hash is not valid UTF-8".into(),
             }
         })?;
         entries.push(FileOfferEntry {
@@ -341,7 +341,7 @@ pub fn encode_packed_small_files(items: &[(u32, Vec<u8>)]) -> Vec<u8> {
 pub fn decode_packed_small_files(data: &[u8]) -> Result<Vec<(u32, &[u8])>, ZincError> {
     if data.len() < 4 {
         return Err(ZincError::Protocol {
-            message: "truncated packed small files frame".into(),
+            reason: "truncated packed small files frame".into(),
         });
     }
     let count = u32::from_be_bytes(data[0..4].try_into().unwrap()) as usize;
@@ -350,7 +350,7 @@ pub fn decode_packed_small_files(data: &[u8]) -> Result<Vec<(u32, &[u8])>, ZincE
     for _ in 0..count {
         if pos + 8 > data.len() {
             return Err(ZincError::Protocol {
-                message: "truncated packed item header".into(),
+                reason: "truncated packed item header".into(),
             });
         }
         let file_index = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap());
@@ -358,7 +358,7 @@ pub fn decode_packed_small_files(data: &[u8]) -> Result<Vec<(u32, &[u8])>, ZincE
         pos += 8;
         if pos + len > data.len() {
             return Err(ZincError::Protocol {
-                message: "truncated packed item payload".into(),
+                reason: "truncated packed item payload".into(),
             });
         }
         items.push((file_index, &data[pos..pos + len]));
