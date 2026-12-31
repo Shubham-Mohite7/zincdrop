@@ -92,11 +92,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.zincdrop.BuildConfig
+import com.example.zincdrop.engine.AppUpdater
 import com.example.zincdrop.engine.EngineBridge
 import com.example.zincdrop.engine.EngineProgress
 import com.example.zincdrop.engine.TransferDirection
 import com.example.zincdrop.engine.TransferHistoryItem
 import com.example.zincdrop.engine.TransferHistoryStore
+import com.example.zincdrop.engine.UpdateState
 import com.example.zincdrop.model.PairingPayload
 import com.example.zincdrop.p2p.NearbyPeer
 import com.example.zincdrop.p2p.P2pState
@@ -127,6 +129,7 @@ fun ZincDropApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val historyStore = remember { TransferHistoryStore(context) }
+    val appUpdater = remember { AppUpdater(context) }
     val p2pController = remember { WifiDirectController(context) }
     val engineBridge = remember { EngineBridge(context, historyStore) }
 
@@ -136,11 +139,15 @@ fun ZincDropApp() {
     val engineProgress by engineBridge.progress.collectAsState()
     val pendingOffer by engineBridge.pendingOffer.collectAsState()
     val pendingPinRequest by engineBridge.pendingPinRequest.collectAsState()
+    val updateState by appUpdater.state.collectAsState()
     val historyItems by historyStore.history.collectAsState()
     val deviceName by historyStore.deviceName.collectAsState()
     val turboMode by historyStore.turboMode.collectAsState()
     val pinEnabled by historyStore.pinEnabled.collectAsState()
     val securityPin by historyStore.securityPin.collectAsState()
+    val saveLocationUri by historyStore.saveLocationUri.collectAsState()
+    val saveLocationLabel by historyStore.saveLocationLabel.collectAsState()
+    val updateToken by historyStore.updateToken.collectAsState()
 
     val streams = if (turboMode) 2 else 1
     val chunkSizeMb = if (turboMode) 2 else 1
@@ -159,11 +166,15 @@ fun ZincDropApp() {
     var showPasteCodeDialog by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showSetPinDialog by remember { mutableStateOf(false) }
+    var showSaveLocationDialog by remember { mutableStateOf(false) }
+    var showUpdateSheet by remember { mutableStateOf(false) }
+    var showUpdateTokenDialog by remember { mutableStateOf(false) }
 
     var pastedCodeInput by remember { mutableStateOf("") }
     var renameInput by remember(deviceName) { mutableStateOf(deviceName) }
     var pinSetupInput by remember(securityPin) { mutableStateOf(securityPin) }
     var senderPinInput by remember(pendingPinRequest) { mutableStateOf("") }
+    var tokenInput by remember(updateToken) { mutableStateOf(updateToken) }
 
     var pendingAutoSend by remember { mutableStateOf(false) }
     var pendingAutoFolderUri by remember { mutableStateOf<Uri?>(null) }
@@ -249,6 +260,7 @@ fun ZincDropApp() {
             showScannerSheet ||
             showQrSheet ||
             showSendPickerSheet ||
+            showUpdateSheet ||
             currentTab != ZincTab.Share
     ) {
         when {
@@ -259,6 +271,7 @@ fun ZincDropApp() {
                 p2pController.stopNearbyDiscovery()
             }
             showSendPickerSheet -> showSendPickerSheet = false
+            showUpdateSheet -> showUpdateSheet = false
             showScannerSheet -> {
                 scannerTorch = false
                 showScannerSheet = false
@@ -358,6 +371,32 @@ fun ZincDropApp() {
     ) { treeUri ->
         if (treeUri != null) {
             selectedFolderUri = treeUri
+        }
+    }
+
+    val saveLocationPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(treeUri, flags)
+            }
+            historyStore.setSaveLocation(treeUri)
+            Toast.makeText(
+                context,
+                "Save location updated",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
+    val localApkPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            appUpdater.prepareLocalApk(uri)
         }
     }
 
@@ -491,18 +530,6 @@ fun ZincDropApp() {
                         selectedFolderUri = selectedFolderUri,
                         onSendClick = ::triggerSendOrPair,
                         onReceiveClick = ::startReceiveFlow,
-                        onSearchNearbyClick = {
-                            if (selectedFiles.isNotEmpty() || selectedFolderUri != null) {
-                                pendingAutoSend = true
-                            }
-                            startNearbySearchFlow()
-                        },
-                        onScanQrClick = {
-                            if (selectedFiles.isNotEmpty() || selectedFolderUri != null) {
-                                pendingAutoSend = true
-                            }
-                            startScanFlow()
-                        },
                         onPickMedia = {
                             mediaPickerLauncher.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
@@ -551,19 +578,35 @@ fun ZincDropApp() {
 
                     ZincTab.History -> HistoryScreen(
                         items = historyItems,
+                        saveLocationLabel = saveLocationLabel,
                         onOpenItem = { item -> TransferHistoryStore.openHistoryItem(context, item) },
                         onClear = { historyStore.clearHistory() },
                     )
 
                     ZincTab.Settings -> SettingsScreen(
                         deviceName = deviceName,
+                        saveLocationLabel = saveLocationLabel,
                         turboMode = turboMode,
                         pinEnabled = pinEnabled,
                         hasPin = securityPin.length >= 4,
+                        updateState = updateState,
                         permissionRefresh = permissionRefresh,
                         onEditDeviceName = {
                             renameInput = deviceName
                             showRenameDialog = true
+                        },
+                        onChangeSaveLocation = {
+                            if (saveLocationUri != null) {
+                                showSaveLocationDialog = true
+                            } else {
+                                saveLocationPickerLauncher.launch(null)
+                            }
+                        },
+                        onOpenUpdate = {
+                            showUpdateSheet = true
+                            if (updateState !is UpdateState.Downloading && updateState !is UpdateState.ReadyToInstall) {
+                                scope.launch { appUpdater.checkForUpdates(updateToken) }
+                            }
                         },
                         onTurboModeChange = { historyStore.setTurboMode(it) },
                         onPinToggle = { enabled ->
@@ -1302,6 +1345,301 @@ fun ZincDropApp() {
         )
     }
 
+    // Save location dialog when a custom folder is currently active
+    if (showSaveLocationDialog) {
+        AlertDialog(
+            onDismissRequest = { showSaveLocationDialog = false },
+            containerColor = ZincPalette.SurfaceElevated,
+            titleContentColor = ZincPalette.LabelPrimary,
+            textContentColor = ZincPalette.LabelSecondary,
+            title = { Text("Save Location") },
+            text = {
+                Text(
+                    "Currently saving received files to $saveLocationLabel.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showSaveLocationDialog = false
+                        saveLocationPickerLauncher.launch(null)
+                    }
+                ) {
+                    Text("Choose Folder", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        historyStore.setSaveLocation(null)
+                        showSaveLocationDialog = false
+                    }
+                ) {
+                    Text("Reset Default", color = ZincPalette.LabelSecondary)
+                }
+            },
+        )
+    }
+
+    // In-app Software Update sheet
+    if (showUpdateSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showUpdateSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = ZincPalette.Surface,
+            contentColor = ZincPalette.LabelPrimary,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp)
+                    .padding(bottom = 24.dp)
+                    .navigationBarsPadding(),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column {
+                        Text("Software Update", style = MaterialTheme.typography.headlineMedium)
+                        Text(
+                            "Installed: v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ZincPalette.LabelSecondary,
+                        )
+                    }
+                    IconButton(onClick = { showUpdateSheet = false }) {
+                        Icon(ZincIcons.Close, contentDescription = "Close", tint = ZincPalette.LabelSecondary)
+                    }
+                }
+
+                MonochromeCard(cornerRadius = 16.dp, backgroundColor = ZincPalette.SurfaceElevated) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        when (val st = updateState) {
+                            is UpdateState.Idle, is UpdateState.Checking -> {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Icon(ZincIcons.Sync, contentDescription = null, modifier = Modifier.size(20.dp))
+                                    Column {
+                                        Text("Checking for updates...", style = MaterialTheme.typography.titleMedium)
+                                        Text(
+                                            "Looking up latest release for ${BuildConfig.GITHUB_REPO}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = ZincPalette.LabelSecondary,
+                                        )
+                                    }
+                                }
+                            }
+                            is UpdateState.UpToDate -> {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Icon(
+                                        ZincIcons.CheckCircle,
+                                        contentDescription = null,
+                                        tint = ZincPalette.StatusGreen,
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                    Column {
+                                        Text("ZincDrop is up to date", style = MaterialTheme.typography.titleMedium)
+                                        Text(
+                                            "v${st.versionName} (Build ${st.versionCode}) is the latest version.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = ZincPalette.LabelSecondary,
+                                        )
+                                    }
+                                }
+                            }
+                            is UpdateState.Available -> {
+                                val rel = st.release
+                                Text("Update Available: v${rel.versionName}", style = MaterialTheme.typography.titleLarge)
+                                Text(
+                                    "Build ${rel.versionCode} · ${formatBytes(rel.apkSizeBytes)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ZincPalette.LabelSecondary,
+                                )
+                                if (rel.releaseNotes.isNotBlank()) {
+                                    Text(
+                                        rel.releaseNotes.take(220),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = ZincPalette.LabelSecondary,
+                                        maxLines = 4,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                MonochromeActionButton(
+                                    text = "Download & Install",
+                                    primary = true,
+                                    onClick = { scope.launch { appUpdater.downloadAndVerify(rel, updateToken) } },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                            is UpdateState.Downloading -> {
+                                Text(
+                                    "Downloading Update · ${st.percent}%",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+                                )
+                                LinearProgressIndicator(
+                                    progress = { (st.percent / 100f).coerceIn(0f, 1f) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(4.dp)
+                                        .clip(CircleShape),
+                                    color = Color.White,
+                                    trackColor = ZincPalette.SurfaceMuted,
+                                )
+                                if (st.totalBytes > 0L) {
+                                    Text(
+                                        "${formatBytes(st.downloadedBytes)} of ${formatBytes(st.totalBytes)}",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                        color = ZincPalette.LabelSecondary,
+                                    )
+                                }
+                            }
+                            is UpdateState.ReadyToInstall -> {
+                                Text("Ready to Install v${st.versionName}", style = MaterialTheme.typography.titleLarge)
+                                Text(
+                                    text = buildString {
+                                        append(if (st.sha256Verified) "SHA-256 verified · " else "")
+                                        append(
+                                            if (st.signatureMatchesInstalled) {
+                                                "App data preserved during update."
+                                            } else {
+                                                "New release signing key detected: if Android blocks upgrade, uninstall old dev build once."
+                                            }
+                                        )
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (st.signatureMatchesInstalled) ZincPalette.StatusGreen else ZincPalette.StatusAmber,
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                MonochromeActionButton(
+                                    text = if (appUpdater.canRequestPackageInstalls()) "Install Now" else "Allow Installs & Continue",
+                                    primary = true,
+                                    onClick = {
+                                        if (!appUpdater.canRequestPackageInstalls()) {
+                                            appUpdater.openInstallPermissionSettings()
+                                        } else {
+                                            appUpdater.launchInstaller(st.apkFile)
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                            is UpdateState.NeedsAuthOrLocalApk -> {
+                                Text("Private Release Access Needed", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "This repository is private. Add a read-only GitHub token to update directly, or install an APK file downloaded from Releases.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ZincPalette.LabelSecondary,
+                                )
+                                MonochromeActionButton(
+                                    text = "Set GitHub Token",
+                                    primary = true,
+                                    onClick = { showUpdateTokenDialog = true },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                            is UpdateState.Error -> {
+                                Text("Update Check Failed", style = MaterialTheme.typography.titleMedium, color = ZincPalette.StatusRed)
+                                Text(st.message, style = MaterialTheme.typography.bodySmall, color = ZincPalette.LabelSecondary)
+                                MonochromeActionButton(
+                                    text = "Try Again",
+                                    primary = true,
+                                    onClick = { scope.launch { appUpdater.checkForUpdates(updateToken) } },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    MonochromeSecondaryPill(
+                        text = "Install APK File",
+                        icon = ZincIcons.File,
+                        onClick = {
+                            localApkPickerLauncher.launch(
+                                arrayOf("application/vnd.android.package-archive", "*/*")
+                            )
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    MonochromeSecondaryPill(
+                        text = if (updateToken.isNotBlank()) "Update Token" else "Add Token",
+                        icon = ZincIcons.Lock,
+                        onClick = { showUpdateTokenDialog = true },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+
+    if (showUpdateTokenDialog) {
+        AlertDialog(
+            onDismissRequest = { showUpdateTokenDialog = false },
+            containerColor = ZincPalette.SurfaceElevated,
+            titleContentColor = ZincPalette.LabelPrimary,
+            textContentColor = ZincPalette.LabelSecondary,
+            title = { Text("GitHub Releases Token") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Optional read-only token used only for private repository updates.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedTextField(
+                        value = tokenInput,
+                        onValueChange = { tokenInput = it },
+                        label = { Text("github_pat_...") },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Color.White,
+                            unfocusedBorderColor = ZincPalette.Hairline,
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White,
+                        ),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        historyStore.setUpdateToken(tokenInput)
+                        showUpdateTokenDialog = false
+                        if (showUpdateSheet) {
+                            scope.launch { appUpdater.checkForUpdates(tokenInput) }
+                        }
+                    }
+                ) {
+                    Text("Save & Check", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUpdateTokenDialog = false }) {
+                    Text("Cancel", color = ZincPalette.LabelSecondary)
+                }
+            },
+        )
+    }
+
     // Incoming transfer explicit consent sheet
     pendingOffer?.let { offer ->
         val totalSize = offer.files.sumOf { it.size.toLong() }
@@ -1348,7 +1686,7 @@ fun ZincDropApp() {
                 }
                 Spacer(modifier = Modifier.height(12.dp))
                 Text(
-                    "Encrypted & integrity-verified. Saved to Downloads/ZincDrop after you accept.",
+                    "Encrypted & integrity-verified. Saved to $saveLocationLabel after you accept.",
                     style = MaterialTheme.typography.labelMedium,
                     color = ZincPalette.LabelTertiary,
                 )
@@ -1438,8 +1776,6 @@ private fun ShareScreen(
     selectedFolderUri: Uri?,
     onSendClick: () -> Unit,
     onReceiveClick: () -> Unit,
-    onSearchNearbyClick: () -> Unit,
-    onScanQrClick: () -> Unit,
     onPickMedia: () -> Unit,
     onPickFiles: () -> Unit,
     onPickFolder: () -> Unit,
@@ -1553,7 +1889,7 @@ private fun ShareScreen(
             )
         }
 
-        // Symmetric centered secondary options
+        // Symmetric centered options while receiving (optional Show QR or Stop Receiving)
         if (p2pState is P2pState.GroupReady || engineProgress.isHosting) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1570,24 +1906,6 @@ private fun ShareScreen(
                     icon = ZincIcons.Close,
                     accentColor = ZincPalette.StatusRed,
                     onClick = onDisconnect,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        } else if (p2pState !is P2pState.Connected) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                MonochromeSecondaryPill(
-                    text = "Search Nearby",
-                    icon = ZincIcons.Wifi,
-                    onClick = onSearchNearbyClick,
-                    modifier = Modifier.weight(1f),
-                )
-                MonochromeSecondaryPill(
-                    text = "Scan QR",
-                    icon = ZincIcons.Bolt,
-                    onClick = onScanQrClick,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -1791,6 +2109,7 @@ private fun ShareScreen(
 @Composable
 private fun HistoryScreen(
     items: List<TransferHistoryItem>,
+    saveLocationLabel: String,
     onOpenItem: (TransferHistoryItem) -> Unit,
     onClear: () -> Unit,
 ) {
@@ -1826,7 +2145,7 @@ private fun HistoryScreen(
                 Text("No Transfers Yet", style = MaterialTheme.typography.titleLarge)
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    "Sent and received files appear here.\nReceived files are saved to Downloads/ZincDrop.",
+                    "Sent and received files appear here.\nReceived files are saved to $saveLocationLabel.",
                     style = MaterialTheme.typography.bodySmall,
                     color = ZincPalette.LabelSecondary,
                     textAlign = TextAlign.Center,
@@ -1894,11 +2213,15 @@ private fun HistoryScreen(
 @Composable
 private fun SettingsScreen(
     deviceName: String,
+    saveLocationLabel: String,
     turboMode: Boolean,
     pinEnabled: Boolean,
     hasPin: Boolean,
+    updateState: UpdateState,
     permissionRefresh: Int,
     onEditDeviceName: () -> Unit,
+    onChangeSaveLocation: () -> Unit,
+    onOpenUpdate: () -> Unit,
     onTurboModeChange: (Boolean) -> Unit,
     onPinToggle: (Boolean) -> Unit,
     onEditPin: () -> Unit,
@@ -1925,9 +2248,11 @@ private fun SettingsScreen(
             )
             GroupedRow(
                 label = "Save Location",
-                value = "Downloads/ZincDrop",
+                value = saveLocationLabel,
                 leadingIcon = ZincIcons.Folder,
+                showChevron = true,
                 showDivider = false,
+                onClick = onChangeSaveLocation,
             )
         }
 
@@ -2038,8 +2363,30 @@ private fun SettingsScreen(
         }
 
         GroupedSection(title = "About") {
+            GroupedRow(
+                label = "Software Update",
+                value = when (updateState) {
+                    is UpdateState.Available -> "v${updateState.release.versionName} Ready"
+                    is UpdateState.ReadyToInstall -> "Install v${updateState.versionName}"
+                    is UpdateState.Downloading -> "${updateState.percent}%"
+                    is UpdateState.UpToDate -> "Up to date"
+                    else -> "Check"
+                },
+                valueColor = if (updateState is UpdateState.Available || updateState is UpdateState.ReadyToInstall) {
+                    ZincPalette.StatusGreen
+                } else {
+                    ZincPalette.LabelSecondary
+                },
+                leadingIcon = ZincIcons.Sync,
+                showChevron = true,
+                onClick = onOpenUpdate,
+            )
             GroupedRow("App", value = "ZincDrop")
-            GroupedRow("Version", value = BuildConfig.VERSION_NAME, showDivider = false)
+            GroupedRow(
+                "Version",
+                value = "v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+                showDivider = false,
+            )
         }
 
         Spacer(modifier = Modifier.height(20.dp))

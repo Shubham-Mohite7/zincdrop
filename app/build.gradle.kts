@@ -11,12 +11,20 @@ android {
         }
     }
 
+    val envVersionCode = System.getenv("ZINCDROP_VERSION_CODE")?.toIntOrNull()
+        ?: (project.findProperty("versionCode") as? String)?.toIntOrNull()
+        ?: 1
+    val envVersionName = System.getenv("ZINCDROP_VERSION_NAME")?.takeIf { it.isNotBlank() }
+        ?: (project.findProperty("versionName") as? String)?.takeIf { it.isNotBlank() }
+        ?: "0.1.0"
+
     defaultConfig {
         applicationId = "com.example.zincdrop"
         minSdk = 29
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = envVersionCode
+        versionName = envVersionName
+        buildConfigField("String", "GITHUB_REPO", "\"Shubham-Mohite7/zincdrop\"")
 
         ndk {
             abiFilters += listOf("arm64-v8a")

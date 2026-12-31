@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.provider.DocumentsContract
 import android.widget.Toast
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -53,6 +54,27 @@ class TransferHistoryStore(context: Context) {
     private val _securityPin = MutableStateFlow(prefs.getString(KEY_SECURITY_PIN, "") ?: "")
     val securityPin: StateFlow<String> = _securityPin.asStateFlow()
 
+    private val _saveLocationUri = MutableStateFlow(prefs.getString(KEY_SAVE_URI, null))
+    val saveLocationUri: StateFlow<String?> = _saveLocationUri.asStateFlow()
+
+    private val _saveLocationLabel = MutableStateFlow(
+        prefs.getString(KEY_SAVE_LABEL, null)?.takeIf { it.isNotBlank() } ?: DEFAULT_SAVE_LABEL
+    )
+    val saveLocationLabel: StateFlow<String> = _saveLocationLabel.asStateFlow()
+
+    private val _updateToken = MutableStateFlow(prefs.getString(KEY_UPDATE_TOKEN, "") ?: "")
+    val updateToken: StateFlow<String> = _updateToken.asStateFlow()
+
+    fun setUpdateToken(token: String) {
+        val clean = token.trim()
+        if (clean.isEmpty()) {
+            prefs.edit().remove(KEY_UPDATE_TOKEN).apply()
+        } else {
+            prefs.edit().putString(KEY_UPDATE_TOKEN, clean).apply()
+        }
+        _updateToken.value = clean
+    }
+
     fun setDeviceName(name: String) {
         val clean = name.trim().ifEmpty { defaultDeviceName() }.take(32)
         prefs.edit().putString(KEY_DEVICE_NAME, clean).apply()
@@ -77,6 +99,29 @@ class TransferHistoryStore(context: Context) {
 
     fun activePinOrNull(): String? =
         if (_pinEnabled.value && _securityPin.value.length >= 4) _securityPin.value else null
+
+    fun setSaveLocation(treeUri: Uri?) {
+        if (treeUri == null) {
+            prefs.edit().remove(KEY_SAVE_URI).remove(KEY_SAVE_LABEL).apply()
+            _saveLocationUri.value = null
+            _saveLocationLabel.value = DEFAULT_SAVE_LABEL
+            return
+        }
+        val label = friendlyTreeLabel(treeUri)
+        prefs.edit()
+            .putString(KEY_SAVE_URI, treeUri.toString())
+            .putString(KEY_SAVE_LABEL, label)
+            .apply()
+        _saveLocationUri.value = treeUri.toString()
+        _saveLocationLabel.value = label
+    }
+
+    private fun friendlyTreeLabel(treeUri: Uri): String {
+        val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull().orEmpty()
+        if (docId.isBlank()) return "Custom Folder"
+        val clean = docId.substringAfter(':', docId).trim('/')
+        return clean.ifBlank { "Internal Storage" }
+    }
 
     fun addRecord(item: TransferHistoryItem) {
         val updated = (listOf(item) + _history.value).take(MAX_HISTORY_ITEMS)
@@ -143,8 +188,12 @@ class TransferHistoryStore(context: Context) {
         private const val KEY_TURBO_MODE = "turbo_mode"
         private const val KEY_PIN_ENABLED = "pin_enabled"
         private const val KEY_SECURITY_PIN = "security_pin"
+        private const val KEY_SAVE_URI = "save_location_uri"
+        private const val KEY_SAVE_LABEL = "save_location_label"
+        private const val KEY_UPDATE_TOKEN = "github_update_token"
         private const val KEY_HISTORY_JSON = "transfer_history_v1"
         private const val MAX_HISTORY_ITEMS = 50
+        const val DEFAULT_SAVE_LABEL = "Downloads/ZincDrop"
 
         fun defaultDeviceName(): String {
             val model = Build.MODEL.orEmpty().trim()
