@@ -393,14 +393,6 @@ fun ZincDropApp() {
         }
     }
 
-    val localApkPickerLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            appUpdater.prepareLocalApk(uri)
-        }
-    }
-
     fun startReceiveFlow() {
         requirePermissions(
             title = "Ready to Receive?",
@@ -748,7 +740,7 @@ fun ZincDropApp() {
                         )
                         GroupedRow(
                             label = "Scan Receiver QR Code",
-                            leadingIcon = ZincIcons.Bolt,
+                            leadingIcon = ZincIcons.QrCode,
                             showChevron = true,
                             showDivider = false,
                             onClick = {
@@ -796,7 +788,7 @@ fun ZincDropApp() {
                     GroupedRow(
                         label = "Scan QR Code",
                         subtitle = "Fast instant camera pairing",
-                        leadingIcon = ZincIcons.Bolt,
+                        leadingIcon = ZincIcons.QrCode,
                         showChevron = true,
                         showDivider = false,
                         onClick = { startScanFlow() },
@@ -1425,7 +1417,7 @@ fun ZincDropApp() {
                     Column {
                         Text("Software Update", style = MaterialTheme.typography.headlineMedium)
                         Text(
-                            "Installed: v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+                            "Installed: v${BuildConfig.VERSION_NAME}",
                             style = MaterialTheme.typography.bodySmall,
                             color = ZincPalette.LabelSecondary,
                         )
@@ -1473,7 +1465,7 @@ fun ZincDropApp() {
                                     Column {
                                         Text("ZincDrop is up to date", style = MaterialTheme.typography.titleMedium)
                                         Text(
-                                            "v${st.versionName} (Build ${st.versionCode}) is the latest version.",
+                                            "v${st.versionName} is the latest version.",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = ZincPalette.LabelSecondary,
                                         )
@@ -1484,7 +1476,7 @@ fun ZincDropApp() {
                                 val rel = st.release
                                 Text("Update Available: v${rel.versionName}", style = MaterialTheme.typography.titleLarge)
                                 Text(
-                                    "Build ${rel.versionCode} · ${formatBytes(rel.apkSizeBytes)}",
+                                    formatBytes(rel.apkSizeBytes),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = ZincPalette.LabelSecondary,
                                 )
@@ -1571,27 +1563,12 @@ fun ZincDropApp() {
                     }
                 }
 
-                Row(
+                MonochromeSecondaryPill(
+                    text = "Check Again",
+                    icon = ZincIcons.Sync,
+                    onClick = { scope.launch { appUpdater.checkForUpdates() } },
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    MonochromeSecondaryPill(
-                        text = "Check Again",
-                        icon = ZincIcons.Sync,
-                        onClick = { scope.launch { appUpdater.checkForUpdates() } },
-                        modifier = Modifier.weight(1f),
-                    )
-                    MonochromeSecondaryPill(
-                        text = "Install APK File",
-                        icon = ZincIcons.File,
-                        onClick = {
-                            localApkPickerLauncher.launch(
-                                arrayOf("application/vnd.android.package-archive", "*/*")
-                            )
-                        },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+                )
             }
         }
     }
@@ -1744,12 +1721,15 @@ private fun ShareScreen(
     onDisconnect: () -> Unit,
     onShowQr: () -> Unit,
 ) {
-    val radarActive = p2pState is P2pState.GroupReady ||
+    val isReceiving = p2pState is P2pState.GroupReady ||
         p2pState is P2pState.CreatingGroup ||
-        p2pState is P2pState.Connecting ||
-        p2pState is P2pState.Connected ||
-        engineProgress.active ||
         engineProgress.isHosting
+    val isConnected = p2pState is P2pState.Connected
+    val hasQueuedFiles = selectedFiles.isNotEmpty() || selectedFolderUri != null
+    val radarSearching = isReceiving ||
+        p2pState is P2pState.Connecting ||
+        engineProgress.active
+    val radarReady = p2pState is P2pState.GroupReady || isConnected
 
     Column(
         modifier = Modifier
@@ -1765,14 +1745,16 @@ private fun ShareScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             MonochromeRadar(
-                active = radarActive,
+                active = radarSearching || radarReady,
                 centerIcon = ZincIcons.Wifi,
-                modifier = Modifier.size(152.dp),
+                isSearching = radarSearching || p2pState is P2pState.Idle,
+                isConnectedOrReady = radarReady,
+                modifier = Modifier.size(156.dp),
             )
             Spacer(modifier = Modifier.height(14.dp))
             Text(
                 text = when (p2pState) {
-                    is P2pState.Idle -> "Ready to Share"
+                    is P2pState.Idle -> if (engineProgress.isHosting) "Ready to Receive" else "Ready to Share"
                     is P2pState.CreatingGroup -> "Starting ${p2pState.bandLabel} Link"
                     is P2pState.GroupReady -> "Ready to Receive"
                     is P2pState.Connecting -> "Connecting to ${p2pState.networkName}"
@@ -1792,7 +1774,11 @@ private fun ShareScreen(
                         "Visible as $deviceName$pinNote · Staying online"
                     }
                     is P2pState.Error -> p2pState.message
-                    else -> "$deviceName · Search nearby or scan QR"
+                    else -> if (engineProgress.isHosting) {
+                        "Listening on Wi-Fi Direct as $deviceName"
+                    } else {
+                        "$deviceName · Search nearby or scan QR"
+                    }
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = if (p2pState is P2pState.Error) ZincPalette.StatusRed else ZincPalette.LabelSecondary,
@@ -1800,14 +1786,13 @@ private fun ShareScreen(
             )
             if (p2pState is P2pState.Connected ||
                 p2pState is P2pState.Connecting ||
-                p2pState is P2pState.CreatingGroup ||
                 p2pState is P2pState.Error
             ) {
                 Spacer(modifier = Modifier.height(4.dp))
                 TextButton(onClick = onDisconnect) {
                     Text(
                         text = when {
-                            p2pState is P2pState.Connecting || p2pState is P2pState.CreatingGroup -> "Cancel"
+                            p2pState is P2pState.Connecting -> "Cancel"
                             p2pState is P2pState.Error -> "Dismiss"
                             else -> "Disconnect"
                         },
@@ -1817,43 +1802,52 @@ private fun ShareScreen(
             }
         }
 
-        // Primary monochrome action pair
+        // Context-aware primary highlighting:
+        // - Idle / Connected / Files queued: Send is the white primary CTA.
+        // - Actively Receiving (with no queued files): Receiving highlights cleanly in dark emerald,
+        //   while Send steps down to subtle secondary so nothing flashes blinding white.
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             MonochromeActionButton(
                 text = when {
-                    selectedFiles.isNotEmpty() && p2pState is P2pState.Connected -> "Send Now"
-                    selectedFiles.isNotEmpty() -> "Pair & Send"
+                    hasQueuedFiles && isConnected -> "Send Now"
+                    hasQueuedFiles -> "Pair & Send"
                     else -> "Send"
                 },
                 icon = ZincIcons.ArrowUp,
-                primary = true,
+                primary = hasQueuedFiles || !isReceiving,
                 enabled = !engineProgress.active,
                 onClick = onSendClick,
                 modifier = Modifier.weight(1f),
             )
-            val isReceiving = p2pState is P2pState.GroupReady || engineProgress.isHosting
             MonochromeActionButton(
-                text = if (isReceiving) "Receiving" else "Receive",
+                text = when {
+                    p2pState is P2pState.CreatingGroup -> "Starting"
+                    isReceiving -> "Receiving"
+                    else -> "Receive"
+                },
                 icon = ZincIcons.ArrowDown,
                 primary = false,
-                enabled = !engineProgress.active && !isReceiving,
-                onClick = onReceiveClick,
+                activeHighlight = isReceiving,
+                activeBorderColor = if (p2pState is P2pState.CreatingGroup) ZincPalette.StatusAmber else ZincPalette.StatusGreen,
+                activeDotColor = if (p2pState is P2pState.CreatingGroup) ZincPalette.StatusAmber else ZincPalette.StatusGreen,
+                enabled = !engineProgress.active,
+                onClick = { if (isReceiving) onShowQr() else onReceiveClick() },
                 modifier = Modifier.weight(1f),
             )
         }
 
-        // Symmetric centered options while receiving (optional Show QR or Stop Receiving)
-        if (p2pState is P2pState.GroupReady || engineProgress.isHosting) {
+        // Symmetric centered options while receiving (Show QR Code or Stop Receiving)
+        if (isReceiving) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 MonochromeSecondaryPill(
                     text = "Show QR Code",
-                    icon = ZincIcons.Bolt,
+                    icon = ZincIcons.QrCode,
                     onClick = onShowQr,
                     modifier = Modifier.weight(1f),
                 )
@@ -2340,7 +2334,7 @@ private fun SettingsScreen(
             GroupedRow("App", value = "ZincDrop")
             GroupedRow(
                 "Version",
-                value = "v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+                value = "v${BuildConfig.VERSION_NAME}",
                 showDivider = false,
             )
         }

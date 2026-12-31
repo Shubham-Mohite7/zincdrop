@@ -262,4 +262,18 @@ object ZincIcons {
             }
         }
     }
+
+    val QrCode: ImageVector by lazy {
+        icon("QrCode") {
+            strokePath {
+                moveTo(4f, 4f); lineTo(9.5f, 4f); lineTo(9.5f, 9.5f); lineTo(4f, 9.5f); close()
+                moveTo(14.5f, 4f); lineTo(20f, 4f); lineTo(20f, 9.5f); lineTo(14.5f, 9.5f); close()
+                moveTo(4f, 14.5f); lineTo(9.5f, 14.5f); lineTo(9.5f, 20f); lineTo(4f, 20f); close()
+                moveTo(14.5f, 14.5f); lineTo(17f, 14.5f); lineTo(17f, 17f)
+                moveTo(19.5f, 14.5f); lineTo(20f, 14.5f)
+                moveTo(14.5f, 19.5f); lineTo(17.5f, 19.5f)
+                moveTo(19.5f, 17f); lineTo(19.5f, 20f)
+            }
+        }
+    }
 }
