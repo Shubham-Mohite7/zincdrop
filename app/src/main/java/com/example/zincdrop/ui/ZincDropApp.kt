@@ -78,9 +78,10 @@ import com.example.zincdrop.p2p.WifiDirectController
 import com.example.zincdrop.permissions.PermissionHelper
 import com.example.zincdrop.qr.QrCodeGenerator
 import com.example.zincdrop.ui.theme.ZincAmber
+import com.example.zincdrop.ui.theme.ZincCyan
 import com.example.zincdrop.ui.theme.ZincGreen
-import com.example.zincdrop.ui.theme.ZincIndigo
 import com.example.zincdrop.ui.theme.ZincRed
+import com.example.zincdrop.ui.theme.ZincViolet
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -165,11 +166,16 @@ fun ZincDropApp() {
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .statusBarsPadding()
-            .navigationBarsPadding(),
+            .background(Color.Black),
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
+        CosmicBackdrop()
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+        ) {
             TopHeader(p2pState = p2pState)
 
             AnimatedContent(
@@ -353,6 +359,7 @@ fun ZincDropApp() {
             onSelect = { currentTab = it },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
                 .padding(horizontal = 24.dp, vertical = 14.dp),
         )
     }
@@ -846,13 +853,13 @@ private fun TransferScreen(
                         modifier = Modifier
                             .size(34.dp)
                             .clip(RoundedCornerShape(10.dp))
-                            .background(ZincIndigo.copy(alpha = 0.14f)),
+                            .background(ZincViolet.copy(alpha = 0.16f)),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             ZincIcons.Folder,
                             contentDescription = null,
-                            tint = ZincIndigo,
+                            tint = ZincViolet,
                             modifier = Modifier.size(18.dp),
                         )
                     }
@@ -1186,7 +1193,7 @@ private fun EngineScreen(streams: Int, chunkSizeMb: Int, encrypted: Boolean) {
             )
             GroupedInfoRow(
                 icon = ZincIcons.CheckCircle,
-                iconTint = ZincIndigo,
+                iconTint = ZincViolet,
                 label = "Verification",
                 value = "BLAKE3",
             )
@@ -1214,7 +1221,7 @@ private fun EngineScreen(streams: Int, chunkSizeMb: Int, encrypted: Boolean) {
             )
             GroupedInfoRow(
                 icon = ZincIcons.Folder,
-                iconTint = ZincIndigo,
+                iconTint = ZincViolet,
                 label = "Small Files",
                 value = "Packed under 256 KiB",
             )
