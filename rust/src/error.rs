@@ -18,8 +18,14 @@ impl fmt::Display for ZincError {
         match self {
             ZincError::InvalidArgument { reason } => write!(f, "invalid argument: {reason}"),
             ZincError::InvalidPath { reason } => write!(f, "invalid path: {reason}"),
-            ZincError::InsufficientSpace { required, available } => {
-                write!(f, "insufficient space: need {required} bytes, have {available}")
+            ZincError::InsufficientSpace {
+                required,
+                available,
+            } => {
+                write!(
+                    f,
+                    "insufficient space: need {required} bytes, have {available}"
+                )
             }
             ZincError::Crypto { reason } => write!(f, "crypto error: {reason}"),
             ZincError::Io { reason } => write!(f, "io error: {reason}"),

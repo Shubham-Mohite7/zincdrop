@@ -98,11 +98,12 @@ pub fn start_speed_test_server(
     encrypted: bool,
     listener: Box<dyn TransferListener>,
 ) -> Result<SpeedTestResult, ZincError> {
-    let addr: SocketAddr = format!("{bind_addr}:{port}")
-        .parse()
-        .map_err(|_| ZincError::InvalidArgument {
-            reason: format!("invalid bind address: {bind_addr}:{port}"),
-        })?;
+    let addr: SocketAddr =
+        format!("{bind_addr}:{port}")
+            .parse()
+            .map_err(|_| ZincError::InvalidArgument {
+                reason: format!("invalid bind address: {bind_addr}:{port}"),
+            })?;
     let cancel = reset_cancel_flag();
     let cb = Arc::new(move |sent, total, mbps| {
         listener.on_progress(sent, total, mbps);
@@ -118,6 +119,7 @@ pub fn start_speed_test_server(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 #[uniffi::export]
 pub fn run_speed_test_client(
     peer_addr: String,
@@ -129,11 +131,12 @@ pub fn run_speed_test_client(
     encrypted: bool,
     listener: Box<dyn TransferListener>,
 ) -> Result<SpeedTestResult, ZincError> {
-    let addr: SocketAddr = format!("{peer_addr}:{port}")
-        .parse()
-        .map_err(|_| ZincError::InvalidArgument {
-            reason: format!("invalid peer address: {peer_addr}:{port}"),
-        })?;
+    let addr: SocketAddr =
+        format!("{peer_addr}:{port}")
+            .parse()
+            .map_err(|_| ZincError::InvalidArgument {
+                reason: format!("invalid peer address: {peer_addr}:{port}"),
+            })?;
     let cancel = reset_cancel_flag();
     let cb = Arc::new(move |sent, total, mbps| {
         listener.on_progress(sent, total, mbps);
@@ -150,6 +153,7 @@ pub fn run_speed_test_client(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 #[uniffi::export]
 pub fn send_files_with_fds(
     peer_addr: String,
@@ -161,11 +165,12 @@ pub fn send_files_with_fds(
     state_dir: String,
     listener: Box<dyn TransferListener>,
 ) -> Result<TransferSummary, ZincError> {
-    let addr: SocketAddr = format!("{peer_addr}:{port}")
-        .parse()
-        .map_err(|_| ZincError::InvalidArgument {
-            reason: format!("invalid peer address: {peer_addr}:{port}"),
-        })?;
+    let addr: SocketAddr =
+        format!("{peer_addr}:{port}")
+            .parse()
+            .map_err(|_| ZincError::InvalidArgument {
+                reason: format!("invalid peer address: {peer_addr}:{port}"),
+            })?;
     let cancel = reset_cancel_flag();
     let cb = Arc::new(move |sent, total, mbps| {
         listener.on_progress(sent, total, mbps);
@@ -182,6 +187,7 @@ pub fn send_files_with_fds(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 #[uniffi::export]
 pub fn receive_files_with_fds(
     bind_addr: String,
@@ -194,11 +200,12 @@ pub fn receive_files_with_fds(
     consent: Box<dyn ReceiveConsentProvider>,
     listener: Box<dyn TransferListener>,
 ) -> Result<TransferSummary, ZincError> {
-    let addr: SocketAddr = format!("{bind_addr}:{port}")
-        .parse()
-        .map_err(|_| ZincError::InvalidArgument {
-            reason: format!("invalid bind address: {bind_addr}:{port}"),
-        })?;
+    let addr: SocketAddr =
+        format!("{bind_addr}:{port}")
+            .parse()
+            .map_err(|_| ZincError::InvalidArgument {
+                reason: format!("invalid bind address: {bind_addr}:{port}"),
+            })?;
     let cancel = reset_cancel_flag();
     let cb = Arc::new(move |sent, total, mbps| {
         listener.on_progress(sent, total, mbps);
@@ -277,10 +284,7 @@ mod tests {
 
     #[test]
     fn packed_small_files_roundtrip() {
-        let items = vec![
-            (0u32, b"alpha".to_vec()),
-            (1u32, b"beta-data".to_vec()),
-        ];
+        let items = vec![(0u32, b"alpha".to_vec()), (1u32, b"beta-data".to_vec())];
         let encoded = encode_packed_small_files(&items);
         let decoded = decode_packed_small_files(&encoded).unwrap();
         assert_eq!(decoded.len(), 2);

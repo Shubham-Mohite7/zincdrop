@@ -82,6 +82,7 @@ struct DiskChunk {
     data: Vec<u8>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn send_files(
     peer_addr: SocketAddr,
     session_key: Vec<u8>,
@@ -189,7 +190,11 @@ pub async fn send_files(
         .await?;
         bytes_sent += small_batch_bytes as u64;
         let elapsed = start.elapsed().as_secs_f64().max(0.001);
-        on_progress(bytes_sent, total_bytes, (bytes_sent as f64 / 1_000_000.0) / elapsed);
+        on_progress(
+            bytes_sent,
+            total_bytes,
+            (bytes_sent as f64 / 1_000_000.0) / elapsed,
+        );
     }
 
     // Separate disk reads from network writes with a bounded queue.
@@ -254,7 +259,11 @@ pub async fn send_files(
         bytes_sent += data_len;
         if last_report.elapsed().as_millis() >= 150 {
             let elapsed = start.elapsed().as_secs_f64().max(0.001);
-            on_progress(bytes_sent, total_bytes, (bytes_sent as f64 / 1_000_000.0) / elapsed);
+            on_progress(
+                bytes_sent,
+                total_bytes,
+                (bytes_sent as f64 / 1_000_000.0) / elapsed,
+            );
             last_report = Instant::now();
         }
     }
@@ -291,6 +300,7 @@ pub async fn send_files(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn receive_files<F>(
     bind_addr: SocketAddr,
     session_key: Vec<u8>,
@@ -322,7 +332,9 @@ where
     }
 
     let (_offer_streams, offer_chunk_size, entries) = decode_offer(&frame_buf)?;
-    let total_bytes: u64 = entries.iter().fold(0u64, |acc, e| acc.saturating_add(e.size));
+    let total_bytes: u64 = entries
+        .iter()
+        .fold(0u64, |acc, e| acc.saturating_add(e.size));
     validate_free_space(total_bytes, free_space_bytes)?;
 
     let ui_offers: Vec<IncomingFileOffer> = entries
@@ -362,7 +374,10 @@ where
 
     let mut expected_hashes: HashMap<u32, (String, String)> = HashMap::new();
     for e in &entries {
-        expected_hashes.insert(e.file_index, (e.relative_path.clone(), e.blake3_hex.clone()));
+        expected_hashes.insert(
+            e.file_index,
+            (e.relative_path.clone(), e.blake3_hex.clone()),
+        );
     }
 
     let mut accept_payload = Vec::new();

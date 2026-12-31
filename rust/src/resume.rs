@@ -16,7 +16,7 @@ impl ResumeStore {
         let mut completed = BTreeSet::new();
 
         if let Ok(data) = fs::read(&state_path) {
-            for chunk in data.chunks_exact(8) {
+            for chunk in data.as_chunks::<8>().0 {
                 let file_idx = u32::from_be_bytes(chunk[0..4].try_into().unwrap());
                 let chunk_idx = u32::from_be_bytes(chunk[4..8].try_into().unwrap());
                 completed.insert((file_idx, chunk_idx));

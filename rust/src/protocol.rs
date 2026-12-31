@@ -5,7 +5,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const MIN_STREAMS: u8 = 1;
 pub const MAX_STREAMS: u8 = 4;
-pub const MIN_CHUNK_SIZE: u32 = 1 * 1024 * 1024; // 1 MiB
+pub const MIN_CHUNK_SIZE: u32 = 1024 * 1024; // 1 MiB
 pub const MAX_CHUNK_SIZE: u32 = 4 * 1024 * 1024; // 4 MiB
 pub const SMALL_FILE_PACK_THRESHOLD: u64 = 256 * 1024; // 256 KiB
 pub const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -301,19 +301,17 @@ pub fn decode_offer(data: &[u8]) -> Result<(u8, u32, Vec<FileOfferEntry>), ZincE
     for _ in 0..count {
         let file_index = u32::from_be_bytes(take(4, &mut pos)?.try_into().unwrap());
         let name_len = u16::from_be_bytes(take(2, &mut pos)?.try_into().unwrap()) as usize;
-        let name_raw = std::str::from_utf8(take(name_len, &mut pos)?).map_err(|_| {
-            ZincError::InvalidPath {
+        let name_raw =
+            std::str::from_utf8(take(name_len, &mut pos)?).map_err(|_| ZincError::InvalidPath {
                 reason: "filename is not valid UTF-8".into(),
-            }
-        })?;
+            })?;
         let relative_path = sanitize_relative_path(name_raw)?;
         let size = u64::from_be_bytes(take(8, &mut pos)?.try_into().unwrap());
         let hash_len = u16::from_be_bytes(take(2, &mut pos)?.try_into().unwrap()) as usize;
-        let hash_str = std::str::from_utf8(take(hash_len, &mut pos)?).map_err(|_| {
-            ZincError::Protocol {
+        let hash_str =
+            std::str::from_utf8(take(hash_len, &mut pos)?).map_err(|_| ZincError::Protocol {
                 reason: "hash is not valid UTF-8".into(),
-            }
-        })?;
+            })?;
         entries.push(FileOfferEntry {
             file_index,
             relative_path,
