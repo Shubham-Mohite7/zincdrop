@@ -62,19 +62,6 @@ class TransferHistoryStore(context: Context) {
     )
     val saveLocationLabel: StateFlow<String> = _saveLocationLabel.asStateFlow()
 
-    private val _updateToken = MutableStateFlow(prefs.getString(KEY_UPDATE_TOKEN, "") ?: "")
-    val updateToken: StateFlow<String> = _updateToken.asStateFlow()
-
-    fun setUpdateToken(token: String) {
-        val clean = token.trim()
-        if (clean.isEmpty()) {
-            prefs.edit().remove(KEY_UPDATE_TOKEN).apply()
-        } else {
-            prefs.edit().putString(KEY_UPDATE_TOKEN, clean).apply()
-        }
-        _updateToken.value = clean
-    }
-
     fun setDeviceName(name: String) {
         val clean = name.trim().ifEmpty { defaultDeviceName() }.take(32)
         prefs.edit().putString(KEY_DEVICE_NAME, clean).apply()
@@ -190,7 +177,6 @@ class TransferHistoryStore(context: Context) {
         private const val KEY_SECURITY_PIN = "security_pin"
         private const val KEY_SAVE_URI = "save_location_uri"
         private const val KEY_SAVE_LABEL = "save_location_label"
-        private const val KEY_UPDATE_TOKEN = "github_update_token"
         private const val KEY_HISTORY_JSON = "transfer_history_v1"
         private const val MAX_HISTORY_ITEMS = 50
         const val DEFAULT_SAVE_LABEL = "Downloads/ZincDrop"

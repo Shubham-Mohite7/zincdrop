@@ -147,7 +147,10 @@ fun ZincDropApp() {
     val securityPin by historyStore.securityPin.collectAsState()
     val saveLocationUri by historyStore.saveLocationUri.collectAsState()
     val saveLocationLabel by historyStore.saveLocationLabel.collectAsState()
-    val updateToken by historyStore.updateToken.collectAsState()
+
+    LaunchedEffect(Unit) {
+        appUpdater.checkForUpdates()
+    }
 
     val streams = if (turboMode) 2 else 1
     val chunkSizeMb = if (turboMode) 2 else 1
@@ -168,13 +171,11 @@ fun ZincDropApp() {
     var showSetPinDialog by remember { mutableStateOf(false) }
     var showSaveLocationDialog by remember { mutableStateOf(false) }
     var showUpdateSheet by remember { mutableStateOf(false) }
-    var showUpdateTokenDialog by remember { mutableStateOf(false) }
 
     var pastedCodeInput by remember { mutableStateOf("") }
     var renameInput by remember(deviceName) { mutableStateOf(deviceName) }
     var pinSetupInput by remember(securityPin) { mutableStateOf(securityPin) }
     var senderPinInput by remember(pendingPinRequest) { mutableStateOf("") }
-    var tokenInput by remember(updateToken) { mutableStateOf(updateToken) }
 
     var pendingAutoSend by remember { mutableStateOf(false) }
     var pendingAutoFolderUri by remember { mutableStateOf<Uri?>(null) }
@@ -622,7 +623,7 @@ fun ZincDropApp() {
                         onOpenUpdate = {
                             showUpdateSheet = true
                             if (updateState !is UpdateState.Downloading && updateState !is UpdateState.ReadyToInstall) {
-                                scope.launch { appUpdater.checkForUpdates(updateToken) }
+                                scope.launch { appUpdater.checkForUpdates() }
                             }
                         },
                         onTurboModeChange = { historyStore.setTurboMode(it) },
@@ -1500,7 +1501,7 @@ fun ZincDropApp() {
                                 MonochromeActionButton(
                                     text = "Download & Install",
                                     primary = true,
-                                    onClick = { scope.launch { appUpdater.downloadAndVerify(rel, updateToken) } },
+                                    onClick = { scope.launch { appUpdater.downloadAndVerify(rel) } },
                                     modifier = Modifier.fillMaxWidth(),
                                 )
                             }
@@ -1556,27 +1557,13 @@ fun ZincDropApp() {
                                     modifier = Modifier.fillMaxWidth(),
                                 )
                             }
-                            is UpdateState.NeedsAuthOrLocalApk -> {
-                                Text("Private Release Access Needed", style = MaterialTheme.typography.titleMedium)
-                                Text(
-                                    "This repository is private. Add a read-only GitHub token to update directly, or install an APK file downloaded from Releases.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = ZincPalette.LabelSecondary,
-                                )
-                                MonochromeActionButton(
-                                    text = "Set GitHub Token",
-                                    primary = true,
-                                    onClick = { showUpdateTokenDialog = true },
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                            }
                             is UpdateState.Error -> {
                                 Text("Update Check Failed", style = MaterialTheme.typography.titleMedium, color = ZincPalette.StatusRed)
                                 Text(st.message, style = MaterialTheme.typography.bodySmall, color = ZincPalette.LabelSecondary)
                                 MonochromeActionButton(
                                     text = "Try Again",
                                     primary = true,
-                                    onClick = { scope.launch { appUpdater.checkForUpdates(updateToken) } },
+                                    onClick = { scope.launch { appUpdater.checkForUpdates() } },
                                     modifier = Modifier.fillMaxWidth(),
                                 )
                             }
@@ -1589,6 +1576,12 @@ fun ZincDropApp() {
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     MonochromeSecondaryPill(
+                        text = "Check Again",
+                        icon = ZincIcons.Sync,
+                        onClick = { scope.launch { appUpdater.checkForUpdates() } },
+                        modifier = Modifier.weight(1f),
+                    )
+                    MonochromeSecondaryPill(
                         text = "Install APK File",
                         icon = ZincIcons.File,
                         onClick = {
@@ -1598,63 +1591,9 @@ fun ZincDropApp() {
                         },
                         modifier = Modifier.weight(1f),
                     )
-                    MonochromeSecondaryPill(
-                        text = if (updateToken.isNotBlank()) "Update Token" else "Add Token",
-                        icon = ZincIcons.Lock,
-                        onClick = { showUpdateTokenDialog = true },
-                        modifier = Modifier.weight(1f),
-                    )
                 }
             }
         }
-    }
-
-    if (showUpdateTokenDialog) {
-        AlertDialog(
-            onDismissRequest = { showUpdateTokenDialog = false },
-            containerColor = ZincPalette.SurfaceElevated,
-            titleContentColor = ZincPalette.LabelPrimary,
-            textContentColor = ZincPalette.LabelSecondary,
-            title = { Text("GitHub Releases Token") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "Optional read-only token used only for private repository updates.",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    OutlinedTextField(
-                        value = tokenInput,
-                        onValueChange = { tokenInput = it },
-                        label = { Text("github_pat_...") },
-                        singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = Color.White,
-                            unfocusedBorderColor = ZincPalette.Hairline,
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White,
-                        ),
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        historyStore.setUpdateToken(tokenInput)
-                        showUpdateTokenDialog = false
-                        if (showUpdateSheet) {
-                            scope.launch { appUpdater.checkForUpdates(tokenInput) }
-                        }
-                    }
-                ) {
-                    Text("Save & Check", color = Color.White)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showUpdateTokenDialog = false }) {
-                    Text("Cancel", color = ZincPalette.LabelSecondary)
-                }
-            },
-        )
     }
 
     // Incoming transfer explicit consent sheet
