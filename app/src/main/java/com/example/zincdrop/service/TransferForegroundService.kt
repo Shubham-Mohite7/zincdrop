@@ -14,8 +14,8 @@ import androidx.core.app.NotificationCompat
 import com.example.zincdrop.MainActivity
 
 /**
- * Keeps multi-file transfers and speed tests alive when the screen turns off
- * or the user switches apps, with live MB/s progress and a Cancel action.
+ * Keeps multi-file transfers alive in the background and forwards notification
+ * Stop button taps directly to the active transfer cancellation hook.
  */
 class TransferForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
@@ -28,6 +28,7 @@ class TransferForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                onStopRequested?.invoke()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
@@ -104,24 +105,25 @@ class TransferForegroundService : Service() {
         const val EXTRA_DETAIL = "detail"
         const val EXTRA_PROGRESS = "progress"
 
+        @Volatile
+        var onStopRequested: (() -> Unit)? = null
+
         fun update(context: Context, title: String, detail: String, progress: Int = -1) {
-            val intent = Intent(context, TransferForegroundService::class.java).apply {
-                action = ACTION_UPDATE
-                putExtra(EXTRA_TITLE, title)
-                putExtra(EXTRA_DETAIL, detail)
-                putExtra(EXTRA_PROGRESS, progress)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                val intent = Intent(context, TransferForegroundService::class.java).apply {
+                    action = ACTION_UPDATE
+                    putExtra(EXTRA_TITLE, title)
+                    putExtra(EXTRA_DETAIL, detail)
+                    putExtra(EXTRA_PROGRESS, progress)
+                }
                 context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
             }
         }
 
         fun stop(context: Context) {
-            context.startService(
-                Intent(context, TransferForegroundService::class.java).apply { action = ACTION_STOP }
-            )
+            runCatching {
+                context.stopService(Intent(context, TransferForegroundService::class.java))
+            }
         }
     }
 }

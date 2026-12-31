@@ -1,23 +1,26 @@
 use crate::crypto::{Direction, StreamCipher, TAG_LEN};
 use crate::error::ZincError;
 use crate::protocol::{
-    decode_offer, decode_packed_small_files, encode_offer, encode_packed_small_files, read_frame,
-    sanitize_relative_path, validate_free_space, validate_tuning, write_frame, FileOfferEntry,
-    FrameType, SMALL_FILE_PACK_THRESHOLD,
+    decode_checksums, decode_offer, decode_packed_small_files, encode_checksums, encode_offer,
+    encode_packed_small_files, finish_read_frame, read_frame_cancellable,
+    read_raw_header_cancellable, sanitize_relative_path, validate_free_space, validate_tuning,
+    write_frame_cancellable, FileOfferEntry, FrameType, SMALL_FILE_PACK_THRESHOLD,
 };
 use crate::resume::ResumeStore;
-use crate::socket::{connect_tuned_stream, create_tuned_listener, tune_stream};
+use crate::socket::{accept_cancellable, connect_tuned_stream, create_tuned_listener};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::os::fd::FromRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::{mpsc, Notify};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::task::JoinSet;
 
-const DISK_QUEUE_CAPACITY: usize = 8;
+const DISK_QUEUE_CAPACITY: usize = 12;
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct OutgoingFileFd {
@@ -82,6 +85,15 @@ struct DiskChunk {
     data: Vec<u8>,
 }
 
+enum ReceivedWork {
+    Packed(Vec<(u32, Vec<u8>)>),
+    Chunk {
+        file_index: u32,
+        chunk_index: u32,
+        data: Vec<u8>,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn send_files(
     peer_addr: SocketAddr,
@@ -91,50 +103,66 @@ pub async fn send_files(
     chunk_size_bytes: u32,
     _state_dir: String,
     cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
     on_progress: Arc<dyn Fn(u64, u64, f64) + Send + Sync>,
 ) -> Result<TransferSummary, ZincError> {
-    let (_streams, chunk_size) = validate_tuning(streams, chunk_size_bytes)?;
+    let (streams, chunk_size) = validate_tuning(streams, chunk_size_bytes)?;
     if outgoing.is_empty() {
         return Err(ZincError::InvalidArgument {
             reason: "no files provided".into(),
         });
     }
 
-    let mut files: Vec<(u32, String, u64, File, String)> = Vec::with_capacity(outgoing.len());
+    let mut files: Vec<(u32, String, u64, File)> = Vec::with_capacity(outgoing.len());
     let mut offers = Vec::with_capacity(outgoing.len());
     let mut total_bytes = 0u64;
 
     for (idx, item) in outgoing.into_iter().enumerate() {
         let safe_name = sanitize_relative_path(&item.relative_path)?;
         let mut file = unsafe { file_from_raw_fd(item.fd)? };
-        let hash_hex = hash_file_blake3(&mut file)?;
+        // Query real size via File metadata when SAF column size was 0/unknown.
+        let actual_size = if item.size > 0 {
+            item.size
+        } else {
+            file.metadata().map(|m| m.len()).unwrap_or(0)
+        };
+        file.seek(SeekFrom::Start(0))?;
         let file_index = idx as u32;
-        total_bytes = total_bytes.saturating_add(item.size);
+        total_bytes = total_bytes.saturating_add(actual_size);
         offers.push(FileOfferEntry {
             file_index,
             relative_path: safe_name.clone(),
-            size: item.size,
-            blake3_hex: hash_hex.clone(),
+            size: actual_size,
+            blake3_hex: String::new(), // Sent after streaming in FileChecksums so offer is instant.
         });
-        files.push((file_index, safe_name, item.size, file, hash_hex));
+        files.push((file_index, safe_name, actual_size, file));
     }
 
-    let mut socket = connect_tuned_stream(peer_addr).await?;
-    let mut tx_cipher = StreamCipher::new(&session_key, 0, Direction::SenderToReceiver)?;
-    let rx_cipher = StreamCipher::new(&session_key, 0, Direction::ReceiverToSender)?;
+    let mut ctrl_socket = connect_tuned_stream(peer_addr, &cancel, &cancel_notify).await?;
+    let mut tx_cipher0 = StreamCipher::new(&session_key, 0, Direction::SenderToReceiver)?;
+    let rx_cipher0 = StreamCipher::new(&session_key, 0, Direction::ReceiverToSender)?;
 
     let mut offer_payload = encode_offer(&offers, streams, chunk_size as u32);
-    write_frame(
-        &mut socket,
+    write_frame_cancellable(
+        &mut ctrl_socket,
         FrameType::TransferOffer,
         0,
-        Some(&mut tx_cipher),
+        Some(&mut tx_cipher0),
         &mut offer_payload,
+        &cancel,
+        &cancel_notify,
     )
     .await?;
 
     let mut control_buf = Vec::with_capacity(1024);
-    let reply = read_frame(&mut socket, Some(&rx_cipher), &mut control_buf).await?;
+    let reply = read_frame_cancellable(
+        &mut ctrl_socket,
+        Some(&rx_cipher0),
+        &mut control_buf,
+        &cancel,
+        &cancel_notify,
+    )
+    .await?;
     match reply.frame_type {
         FrameType::TransferAccept => {}
         FrameType::TransferReject => return Err(ZincError::Rejected),
@@ -146,141 +174,256 @@ pub async fn send_files(
     }
 
     let start = Instant::now();
-    let mut bytes_sent = 0u64;
+    let bytes_sent = Arc::new(AtomicU64::new(0));
+    let mut checksums: Vec<(u32, String)> = Vec::with_capacity(files.len());
 
-    // Pack small files together to avoid per-file framing overhead.
+    // Pack small files together on stream 0 to avoid per-file framing and connection overhead.
     let mut small_batch: Vec<(u32, Vec<u8>)> = Vec::new();
     let mut small_batch_bytes = 0usize;
     let mut large_files = Vec::new();
 
-    for (file_index, name, size, mut file, hash_hex) in files {
+    for (file_index, name, size, mut file) in files {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(ZincError::Cancelled);
+        }
         if size <= SMALL_FILE_PACK_THRESHOLD {
             let mut data = Vec::with_capacity(size as usize);
             file.read_to_end(&mut data)?;
+            let hash_hex = blake3::hash(&data).to_hex().to_string();
+            checksums.push((file_index, hash_hex));
+
             if small_batch_bytes + data.len() > chunk_size && !small_batch.is_empty() {
                 let mut payload = encode_packed_small_files(&small_batch);
-                write_frame(
-                    &mut socket,
+                write_frame_cancellable(
+                    &mut ctrl_socket,
                     FrameType::PackedSmallFiles,
                     0,
-                    Some(&mut tx_cipher),
+                    Some(&mut tx_cipher0),
                     &mut payload,
+                    &cancel,
+                    &cancel_notify,
                 )
                 .await?;
-                bytes_sent += small_batch_bytes as u64;
+                let sent = bytes_sent.fetch_add(small_batch_bytes as u64, Ordering::Relaxed)
+                    + small_batch_bytes as u64;
+                let elapsed = start.elapsed().as_secs_f64().max(0.001);
+                on_progress(sent, total_bytes, (sent as f64 / 1_000_000.0) / elapsed);
                 small_batch.clear();
                 small_batch_bytes = 0;
             }
             small_batch_bytes += data.len();
             small_batch.push((file_index, data));
         } else {
-            large_files.push((file_index, name, size, file, hash_hex));
+            large_files.push((file_index, name, size, file));
         }
     }
 
     if !small_batch.is_empty() {
         let mut payload = encode_packed_small_files(&small_batch);
-        write_frame(
-            &mut socket,
+        write_frame_cancellable(
+            &mut ctrl_socket,
             FrameType::PackedSmallFiles,
             0,
-            Some(&mut tx_cipher),
+            Some(&mut tx_cipher0),
             &mut payload,
+            &cancel,
+            &cancel_notify,
         )
         .await?;
-        bytes_sent += small_batch_bytes as u64;
+        let sent = bytes_sent.fetch_add(small_batch_bytes as u64, Ordering::Relaxed)
+            + small_batch_bytes as u64;
         let elapsed = start.elapsed().as_secs_f64().max(0.001);
-        on_progress(
-            bytes_sent,
-            total_bytes,
-            (bytes_sent as f64 / 1_000_000.0) / elapsed,
-        );
+        on_progress(sent, total_bytes, (sent as f64 / 1_000_000.0) / elapsed);
     }
 
-    // Separate disk reads from network writes with a bounded queue.
-    let (tx, mut rx) = mpsc::channel::<Result<DiskChunk, ZincError>>(DISK_QUEUE_CAPACITY);
-    let cancel_reader = cancel.clone();
-    let reader_handle = tokio::task::spawn_blocking(move || {
-        for (file_index, _name, _size, mut file, _hash) in large_files {
-            let mut chunk_index = 0u32;
-            loop {
-                if cancel_reader.load(Ordering::Relaxed) {
-                    let _ = tx.blocking_send(Err(ZincError::Cancelled));
-                    return;
-                }
-                let mut buf = vec![0u8; chunk_size];
-                match file.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        buf.truncate(n);
-                        if tx
-                            .blocking_send(Ok(DiskChunk {
-                                file_index,
-                                chunk_index,
-                                data: buf,
-                            }))
-                            .is_err()
-                        {
-                            return;
+    if !large_files.is_empty() {
+        // Bounded buffer pool eliminates per-chunk heap allocation.
+        let pool_size = (streams as usize) * 2 + 4;
+        let (pool_tx, pool_rx) = mpsc::channel::<Vec<u8>>(pool_size);
+        for _ in 0..pool_size {
+            let _ = pool_tx.try_send(vec![0u8; chunk_size]);
+        }
+        let pool_rx = Arc::new(std::sync::Mutex::new(pool_rx));
+
+        let (chunk_tx, chunk_rx) =
+            mpsc::channel::<Result<DiskChunk, ZincError>>(DISK_QUEUE_CAPACITY);
+        let shared_chunk_rx = Arc::new(Mutex::new(chunk_rx));
+
+        let cancel_reader = cancel.clone();
+        let pool_tx_reader = pool_tx.clone();
+        let reader_handle = tokio::task::spawn_blocking(move || {
+            let mut file_hashes = Vec::with_capacity(large_files.len());
+            for (file_index, _name, _size, mut file) in large_files {
+                let mut hasher = blake3::Hasher::new();
+                let mut chunk_index = 0u32;
+                loop {
+                    if cancel_reader.load(Ordering::Relaxed) {
+                        let _ = chunk_tx.blocking_send(Err(ZincError::Cancelled));
+                        return Ok::<Vec<(u32, String)>, ZincError>(file_hashes);
+                    }
+                    let mut buf = {
+                        let mut guard = pool_rx.lock().unwrap();
+                        guard
+                            .blocking_recv()
+                            .unwrap_or_else(|| vec![0u8; chunk_size])
+                    };
+                    buf.resize(chunk_size, 0);
+
+                    let mut read_total = 0usize;
+                    while read_total < chunk_size {
+                        match file.read(&mut buf[read_total..]) {
+                            Ok(0) => break,
+                            Ok(n) => read_total += n,
+                            Err(e) => {
+                                let err = ZincError::from(e);
+                                let _ = chunk_tx.blocking_send(Err(err.clone()));
+                                return Err(err);
+                            }
                         }
-                        chunk_index += 1;
                     }
-                    Err(e) => {
-                        let _ = tx.blocking_send(Err(ZincError::from(e)));
-                        return;
+                    if read_total == 0 {
+                        let _ = pool_tx_reader.try_send(buf);
+                        break;
                     }
+                    buf.truncate(read_total);
+                    hasher.update(&buf);
+                    if chunk_tx
+                        .blocking_send(Ok(DiskChunk {
+                            file_index,
+                            chunk_index,
+                            data: buf,
+                        }))
+                        .is_err()
+                    {
+                        return Ok(file_hashes);
+                    }
+                    chunk_index += 1;
                 }
+                file_hashes.push((file_index, hasher.finalize().to_hex().to_string()));
             }
-        }
-    });
+            Ok(file_hashes)
+        });
 
-    let mut frame_buf = Vec::with_capacity(chunk_size + 16 + TAG_LEN);
-    let mut last_report = Instant::now();
-    while let Some(item) = rx.recv().await {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(ZincError::Cancelled);
-        }
-        let chunk = item?;
-        let data_len = chunk.data.len() as u64;
-        frame_buf.clear();
-        frame_buf.extend_from_slice(&chunk.file_index.to_be_bytes());
-        frame_buf.extend_from_slice(&chunk.chunk_index.to_be_bytes());
-        frame_buf.extend_from_slice(&chunk.data);
+        // Open parallel worker sockets (streams 1..streams) while stream 0 also carries chunks.
+        let mut workers = JoinSet::new();
+        for stream_id in 1..streams {
+            let key = session_key.clone();
+            let shared_rx = shared_chunk_rx.clone();
+            let bytes_sent = bytes_sent.clone();
+            let cancel = cancel.clone();
+            let cancel_notify = cancel_notify.clone();
+            let on_progress = on_progress.clone();
+            let pool_tx_ret = pool_tx.clone();
 
-        write_frame(
-            &mut socket,
-            FrameType::ChunkData,
+            workers.spawn(async move {
+                let mut sock = connect_tuned_stream(peer_addr, &cancel, &cancel_notify).await?;
+                let mut cipher = StreamCipher::new(&key, stream_id, Direction::SenderToReceiver)?;
+                let mut join_payload = Vec::new();
+                write_frame_cancellable(
+                    &mut sock,
+                    FrameType::StreamJoin,
+                    stream_id,
+                    Some(&mut cipher),
+                    &mut join_payload,
+                    &cancel,
+                    &cancel_notify,
+                )
+                .await?;
+
+                send_worker_loop(
+                    &mut sock,
+                    stream_id,
+                    &mut cipher,
+                    shared_rx,
+                    pool_tx_ret,
+                    bytes_sent,
+                    total_bytes,
+                    start,
+                    chunk_size,
+                    cancel.clone(),
+                    cancel_notify.clone(),
+                    on_progress,
+                )
+                .await?;
+
+                let mut done_payload = Vec::new();
+                write_frame_cancellable(
+                    &mut sock,
+                    FrameType::TransferDone,
+                    stream_id,
+                    Some(&mut cipher),
+                    &mut done_payload,
+                    &cancel,
+                    &cancel_notify,
+                )
+                .await?;
+                Ok::<(), ZincError>(())
+            });
+        }
+
+        // Stream 0 also participates in sending chunks!
+        let dummy_pool_tx = pool_tx.clone();
+        let stream0_res = send_worker_loop(
+            &mut ctrl_socket,
             0,
-            Some(&mut tx_cipher),
-            &mut frame_buf,
+            &mut tx_cipher0,
+            shared_chunk_rx.clone(),
+            dummy_pool_tx,
+            bytes_sent.clone(),
+            total_bytes,
+            start,
+            chunk_size,
+            cancel.clone(),
+            cancel_notify.clone(),
+            on_progress.clone(),
         )
-        .await?;
+        .await;
 
-        bytes_sent += data_len;
-        if last_report.elapsed().as_millis() >= 150 {
-            let elapsed = start.elapsed().as_secs_f64().max(0.001);
-            on_progress(
-                bytes_sent,
-                total_bytes,
-                (bytes_sent as f64 / 1_000_000.0) / elapsed,
-            );
-            last_report = Instant::now();
+        while let Some(res) = workers.join_next().await {
+            res.map_err(|e| ZincError::Io {
+                reason: e.to_string(),
+            })??;
         }
+        stream0_res?;
+
+        let large_hashes = reader_handle.await.map_err(|e| ZincError::Io {
+            reason: e.to_string(),
+        })??;
+        checksums.extend(large_hashes);
     }
 
-    let _ = reader_handle.await;
-
-    let mut done_payload = Vec::new();
-    write_frame(
-        &mut socket,
-        FrameType::TransferDone,
+    let mut hash_payload = encode_checksums(&checksums);
+    write_frame_cancellable(
+        &mut ctrl_socket,
+        FrameType::FileChecksums,
         0,
-        Some(&mut tx_cipher),
-        &mut done_payload,
+        Some(&mut tx_cipher0),
+        &mut hash_payload,
+        &cancel,
+        &cancel_notify,
     )
     .await?;
 
-    let ack = read_frame(&mut socket, Some(&rx_cipher), &mut control_buf).await?;
+    let mut done_payload = Vec::new();
+    write_frame_cancellable(
+        &mut ctrl_socket,
+        FrameType::TransferDone,
+        0,
+        Some(&mut tx_cipher0),
+        &mut done_payload,
+        &cancel,
+        &cancel_notify,
+    )
+    .await?;
+
+    let ack = read_frame_cancellable(
+        &mut ctrl_socket,
+        Some(&rx_cipher0),
+        &mut control_buf,
+        &cancel,
+        &cancel_notify,
+    )
+    .await?;
     if ack.frame_type != FrameType::TransferDone {
         return Err(ZincError::Protocol {
             reason: "expected TransferDone ack from receiver".into(),
@@ -288,16 +431,83 @@ pub async fn send_files(
     }
 
     let duration_ms = start.elapsed().as_millis().max(1) as u64;
-    let mb_per_sec = (bytes_sent as f64 / 1_000_000.0) / (duration_ms as f64 / 1000.0);
-    on_progress(bytes_sent, total_bytes, mb_per_sec);
+    let total_sent = bytes_sent.load(Ordering::Relaxed);
+    let mb_per_sec = (total_sent as f64 / 1_000_000.0) / (duration_ms as f64 / 1000.0);
+    on_progress(total_sent, total_bytes, mb_per_sec);
 
     Ok(TransferSummary {
         files_transferred: offers.len() as u32,
-        bytes_transferred: bytes_sent,
+        bytes_transferred: total_sent,
         duration_ms,
         mb_per_sec,
         verified: true,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_worker_loop(
+    socket: &mut TcpStream,
+    stream_id: u8,
+    cipher: &mut StreamCipher,
+    shared_rx: Arc<Mutex<mpsc::Receiver<Result<DiskChunk, ZincError>>>>,
+    pool_tx: mpsc::Sender<Vec<u8>>,
+    bytes_sent: Arc<AtomicU64>,
+    total_bytes: u64,
+    start: Instant,
+    chunk_size: usize,
+    cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+    on_progress: Arc<dyn Fn(u64, u64, f64) + Send + Sync>,
+) -> Result<(), ZincError> {
+    let mut frame_buf = Vec::with_capacity(chunk_size + 16 + TAG_LEN);
+    let mut last_report = Instant::now();
+
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(ZincError::Cancelled);
+        }
+        let next = {
+            let mut rx = shared_rx.lock().await;
+            tokio::select! {
+                biased;
+                _ = cancel_notify.notified() => return Err(ZincError::Cancelled),
+                msg = rx.recv() => msg,
+            }
+        };
+        let Some(item) = next else {
+            break;
+        };
+        let mut chunk = item?;
+        let data_len = chunk.data.len() as u64;
+
+        frame_buf.clear();
+        frame_buf.extend_from_slice(&chunk.file_index.to_be_bytes());
+        frame_buf.extend_from_slice(&chunk.chunk_index.to_be_bytes());
+        frame_buf.extend_from_slice(&chunk.data);
+
+        // Return raw buffer to pool immediately after copying into frame_buf.
+        chunk.data.clear();
+        let _ = pool_tx.try_send(chunk.data);
+
+        write_frame_cancellable(
+            socket,
+            FrameType::ChunkData,
+            stream_id,
+            Some(cipher),
+            &mut frame_buf,
+            &cancel,
+            &cancel_notify,
+        )
+        .await?;
+
+        let sent = bytes_sent.fetch_add(data_len, Ordering::Relaxed) + data_len;
+        if last_report.elapsed().as_millis() >= 120 {
+            let elapsed = start.elapsed().as_secs_f64().max(0.001);
+            on_progress(sent, total_bytes, (sent as f64 / 1_000_000.0) / elapsed);
+            last_report = Instant::now();
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -316,33 +526,67 @@ pub async fn receive_files<F>(
 where
     F: FnOnce(Vec<IncomingFileOffer>) -> Vec<AcceptedFileFd> + Send + 'static,
 {
-    let (_streams, chunk_size) = validate_tuning(streams, chunk_size_bytes)?;
+    validate_tuning(streams, chunk_size_bytes)?;
     let listener = create_tuned_listener(bind_addr)?;
-    let (mut socket, _) = tokio::select! {
-        res = listener.accept() => res?,
-        _ = cancel_notify.notified() => return Err(ZincError::Cancelled),
-    };
-    if cancel.load(Ordering::Relaxed) {
-        return Err(ZincError::Cancelled);
-    }
-    tune_stream(&socket)?;
+    receive_files_with_listener(
+        listener,
+        session_key,
+        free_space_bytes,
+        streams,
+        chunk_size_bytes,
+        state_dir,
+        cancel,
+        cancel_notify,
+        consent_fn,
+        on_progress,
+    )
+    .await
+}
 
-    let rx_cipher = StreamCipher::new(&session_key, 0, Direction::SenderToReceiver)?;
-    let mut tx_cipher = StreamCipher::new(&session_key, 0, Direction::ReceiverToSender)?;
+#[allow(clippy::too_many_arguments)]
+pub async fn receive_files_with_listener<F>(
+    listener: TcpListener,
+    session_key: Vec<u8>,
+    free_space_bytes: u64,
+    _streams: u8,
+    chunk_size_bytes: u32,
+    state_dir: String,
+    cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+    consent_fn: F,
+    on_progress: Arc<dyn Fn(u64, u64, f64) + Send + Sync>,
+) -> Result<TransferSummary, ZincError>
+where
+    F: FnOnce(Vec<IncomingFileOffer>) -> Vec<AcceptedFileFd> + Send + 'static,
+{
+    let (_, chunk_size) = validate_tuning(1, chunk_size_bytes)?;
+    let mut ctrl_socket = accept_cancellable(&listener, &cancel, &cancel_notify).await?;
+
+    let rx_cipher0 = StreamCipher::new(&session_key, 0, Direction::SenderToReceiver)?;
+    let mut tx_cipher0 = StreamCipher::new(&session_key, 0, Direction::ReceiverToSender)?;
 
     let mut frame_buf = Vec::with_capacity(chunk_size + 64 + TAG_LEN);
-    let offer_header = read_frame(&mut socket, Some(&rx_cipher), &mut frame_buf).await?;
+    let offer_header = read_frame_cancellable(
+        &mut ctrl_socket,
+        Some(&rx_cipher0),
+        &mut frame_buf,
+        &cancel,
+        &cancel_notify,
+    )
+    .await?;
     if offer_header.frame_type != FrameType::TransferOffer {
         return Err(ZincError::Protocol {
             reason: "expected TransferOffer frame".into(),
         });
     }
 
-    let (_offer_streams, offer_chunk_size, entries) = decode_offer(&frame_buf)?;
+    let (offer_streams, offer_chunk_size, entries) = decode_offer(&frame_buf)?;
     let total_bytes: u64 = entries
         .iter()
         .fold(0u64, |acc, e| acc.saturating_add(e.size));
     validate_free_space(total_bytes, free_space_bytes)?;
+
+    let has_large_files = entries.iter().any(|e| e.size > SMALL_FILE_PACK_THRESHOLD);
 
     let ui_offers: Vec<IncomingFileOffer> = entries
         .iter()
@@ -362,12 +606,14 @@ where
 
     if accepted.is_empty() {
         let mut reject_payload = Vec::new();
-        let _ = write_frame(
-            &mut socket,
+        let _ = write_frame_cancellable(
+            &mut ctrl_socket,
             FrameType::TransferReject,
             0,
-            Some(&mut tx_cipher),
+            Some(&mut tx_cipher0),
             &mut reject_payload,
+            &cancel,
+            &cancel_notify,
         )
         .await;
         return Err(ZincError::Rejected);
@@ -388,12 +634,14 @@ where
     }
 
     let mut accept_payload = Vec::new();
-    write_frame(
-        &mut socket,
+    write_frame_cancellable(
+        &mut ctrl_socket,
         FrameType::TransferAccept,
         0,
-        Some(&mut tx_cipher),
+        Some(&mut tx_cipher0),
         &mut accept_payload,
+        &cancel,
+        &cancel_notify,
     )
     .await?;
 
@@ -401,25 +649,159 @@ where
     let mut resume_store = ResumeStore::load(&state_dir, &session_tag);
 
     let start = Instant::now();
-    let mut bytes_received = 0u64;
-    let mut last_report = Instant::now();
+    let bytes_received = Arc::new(AtomicU64::new(0));
+    let (disk_tx, mut disk_rx) = mpsc::channel::<ReceivedWork>(DISK_QUEUE_CAPACITY);
 
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(ZincError::Cancelled);
+    // Dedicated disk writer task keeps disk I/O off the Tokio network reactor.
+    let writer_handle = tokio::task::spawn_blocking(move || {
+        while let Some(work) = disk_rx.blocking_recv() {
+            match work {
+                ReceivedWork::Packed(items) => {
+                    for (file_index, data) in items {
+                        if let Some(file) = open_files.get_mut(&file_index) {
+                            file.seek(SeekFrom::Start(0))?;
+                            file.write_all(&data)?;
+                            resume_store.mark_completed(file_index, 0);
+                        }
+                    }
+                }
+                ReceivedWork::Chunk {
+                    file_index,
+                    chunk_index,
+                    data,
+                } => {
+                    if !resume_store.is_completed(file_index, chunk_index) {
+                        if let Some(file) = open_files.get_mut(&file_index) {
+                            let offset = (chunk_index as u64) * (offer_chunk_size as u64);
+                            file.seek(SeekFrom::Start(offset))?;
+                            file.write_all(&data)?;
+                            resume_store.mark_completed(file_index, chunk_index);
+                        }
+                    }
+                }
+            }
         }
-        let header = read_frame(&mut socket, Some(&rx_cipher), &mut frame_buf).await?;
+        Ok::<(HashMap<u32, File>, ResumeStore), ZincError>((open_files, resume_store))
+    });
+
+    // Spawn accept tasks for parallel worker streams (1..offer_streams) when large files exist.
+    let mut worker_tasks = JoinSet::new();
+    if has_large_files && offer_streams > 1 {
+        for _ in 1..offer_streams {
+            let mut sock = accept_cancellable(&listener, &cancel, &cancel_notify).await?;
+            let key = session_key.clone();
+            let disk_tx = disk_tx.clone();
+            let bytes_received = bytes_received.clone();
+            let cancel = cancel.clone();
+            let cancel_notify = cancel_notify.clone();
+            let on_progress = on_progress.clone();
+
+            worker_tasks.spawn(async move {
+                let first_raw =
+                    read_raw_header_cancellable(&mut sock, &cancel, &cancel_notify).await?;
+                let stream_id = first_raw[1];
+                if stream_id == 0 || stream_id >= offer_streams {
+                    return Err(ZincError::Protocol {
+                        reason: format!("invalid worker stream_id {stream_id}"),
+                    });
+                }
+                let rx_cipher = StreamCipher::new(&key, stream_id, Direction::SenderToReceiver)?;
+                let mut wbuf = Vec::with_capacity(offer_chunk_size as usize + 64 + TAG_LEN);
+                let first_hdr = finish_read_frame(
+                    &mut sock,
+                    first_raw,
+                    Some(&rx_cipher),
+                    &mut wbuf,
+                    &cancel,
+                    &cancel_notify,
+                )
+                .await?;
+                if first_hdr.frame_type != FrameType::StreamJoin {
+                    return Err(ZincError::Protocol {
+                        reason: "expected StreamJoin on worker stream".into(),
+                    });
+                }
+
+                let mut last_report = Instant::now();
+                loop {
+                    let hdr = read_frame_cancellable(
+                        &mut sock,
+                        Some(&rx_cipher),
+                        &mut wbuf,
+                        &cancel,
+                        &cancel_notify,
+                    )
+                    .await?;
+                    match hdr.frame_type {
+                        FrameType::ChunkData => {
+                            if wbuf.len() < 8 {
+                                return Err(ZincError::Protocol {
+                                    reason: "truncated chunk header".into(),
+                                });
+                            }
+                            let file_index = u32::from_be_bytes(wbuf[0..4].try_into().unwrap());
+                            let chunk_index = u32::from_be_bytes(wbuf[4..8].try_into().unwrap());
+                            let data = wbuf[8..].to_vec();
+                            let len = data.len() as u64;
+                            disk_tx
+                                .send(ReceivedWork::Chunk {
+                                    file_index,
+                                    chunk_index,
+                                    data,
+                                })
+                                .await
+                                .map_err(|_| ZincError::Io {
+                                    reason: "disk writer closed".into(),
+                                })?;
+                            let rec = bytes_received.fetch_add(len, Ordering::Relaxed) + len;
+                            if last_report.elapsed().as_millis() >= 120 {
+                                let elapsed = start.elapsed().as_secs_f64().max(0.001);
+                                on_progress(rec, total_bytes, (rec as f64 / 1_000_000.0) / elapsed);
+                                last_report = Instant::now();
+                            }
+                        }
+                        FrameType::TransferDone => break,
+                        _ => {
+                            return Err(ZincError::Protocol {
+                                reason: "unexpected frame on worker stream".into(),
+                            });
+                        }
+                    }
+                }
+                Ok::<(), ZincError>(())
+            });
+        }
+    }
+
+    // Stream 0 loop
+    let mut last_report = Instant::now();
+    loop {
+        let header = read_frame_cancellable(
+            &mut ctrl_socket,
+            Some(&rx_cipher0),
+            &mut frame_buf,
+            &cancel,
+            &cancel_notify,
+        )
+        .await?;
         match header.frame_type {
             FrameType::PackedSmallFiles => {
                 let items = decode_packed_small_files(&frame_buf)?;
-                for (file_index, data) in items {
-                    if let Some(file) = open_files.get_mut(&file_index) {
-                        file.seek(SeekFrom::Start(0))?;
-                        file.write_all(data)?;
-                        resume_store.mark_completed(file_index, 0);
-                        bytes_received += data.len() as u64;
-                    }
+                let mut owned = Vec::with_capacity(items.len());
+                let mut batch_len = 0u64;
+                for (file_index, slice) in items {
+                    batch_len += slice.len() as u64;
+                    owned.push((file_index, slice.to_vec()));
                 }
+                disk_tx
+                    .send(ReceivedWork::Packed(owned))
+                    .await
+                    .map_err(|_| ZincError::Io {
+                        reason: "disk writer closed".into(),
+                    })?;
+                let rec = bytes_received.fetch_add(batch_len, Ordering::Relaxed) + batch_len;
+                let elapsed = start.elapsed().as_secs_f64().max(0.001);
+                on_progress(rec, total_bytes, (rec as f64 / 1_000_000.0) / elapsed);
             }
             FrameType::ChunkData => {
                 if frame_buf.len() < 8 {
@@ -429,17 +811,32 @@ where
                 }
                 let file_index = u32::from_be_bytes(frame_buf[0..4].try_into().unwrap());
                 let chunk_index = u32::from_be_bytes(frame_buf[4..8].try_into().unwrap());
-                let chunk_data = &frame_buf[8..];
-
-                if !resume_store.is_completed(file_index, chunk_index) {
-                    if let Some(file) = open_files.get_mut(&file_index) {
-                        let offset = (chunk_index as u64) * (offer_chunk_size as u64);
-                        file.seek(SeekFrom::Start(offset))?;
-                        file.write_all(chunk_data)?;
-                        resume_store.mark_completed(file_index, chunk_index);
+                let data = frame_buf[8..].to_vec();
+                let len = data.len() as u64;
+                disk_tx
+                    .send(ReceivedWork::Chunk {
+                        file_index,
+                        chunk_index,
+                        data,
+                    })
+                    .await
+                    .map_err(|_| ZincError::Io {
+                        reason: "disk writer closed".into(),
+                    })?;
+                let rec = bytes_received.fetch_add(len, Ordering::Relaxed) + len;
+                if last_report.elapsed().as_millis() >= 120 {
+                    let elapsed = start.elapsed().as_secs_f64().max(0.001);
+                    on_progress(rec, total_bytes, (rec as f64 / 1_000_000.0) / elapsed);
+                    last_report = Instant::now();
+                }
+            }
+            FrameType::FileChecksums => {
+                let items = decode_checksums(&frame_buf)?;
+                for (idx, hex) in items {
+                    if let Some((name, _)) = expected_hashes.get(&idx).cloned() {
+                        expected_hashes.insert(idx, (name, hex));
                     }
                 }
-                bytes_received += chunk_data.len() as u64;
             }
             FrameType::TransferDone => {
                 break;
@@ -450,17 +847,18 @@ where
                 });
             }
         }
-
-        if last_report.elapsed().as_millis() >= 150 {
-            let elapsed = start.elapsed().as_secs_f64().max(0.001);
-            on_progress(
-                bytes_received,
-                total_bytes,
-                (bytes_received as f64 / 1_000_000.0) / elapsed,
-            );
-            last_report = Instant::now();
-        }
     }
+
+    while let Some(res) = worker_tasks.join_next().await {
+        res.map_err(|e| ZincError::Io {
+            reason: e.to_string(),
+        })??;
+    }
+    drop(disk_tx);
+
+    let (open_files, resume_store) = writer_handle.await.map_err(|e| ZincError::Io {
+        reason: e.to_string(),
+    })??;
 
     // Flush and verify BLAKE3 for every accepted file.
     for (file_index, mut file) in open_files {
@@ -478,22 +876,25 @@ where
     resume_store.clear();
 
     let mut done_ack = Vec::new();
-    write_frame(
-        &mut socket,
+    write_frame_cancellable(
+        &mut ctrl_socket,
         FrameType::TransferDone,
         0,
-        Some(&mut tx_cipher),
+        Some(&mut tx_cipher0),
         &mut done_ack,
+        &cancel,
+        &cancel_notify,
     )
     .await?;
 
     let duration_ms = start.elapsed().as_millis().max(1) as u64;
-    let mb_per_sec = (bytes_received as f64 / 1_000_000.0) / (duration_ms as f64 / 1000.0);
-    on_progress(bytes_received, total_bytes, mb_per_sec);
+    let total_rec = bytes_received.load(Ordering::Relaxed);
+    let mb_per_sec = (total_rec as f64 / 1_000_000.0) / (duration_ms as f64 / 1000.0);
+    on_progress(total_rec, total_bytes, mb_per_sec);
 
     Ok(TransferSummary {
         files_transferred: entries.len() as u32,
-        bytes_transferred: bytes_received,
+        bytes_transferred: total_rec,
         duration_ms,
         mb_per_sec,
         verified: true,

@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 @Composable
 fun QrScannerView(
     modifier: Modifier = Modifier,
+    acceptQr: (String) -> Boolean = { true },
     onQrDetected: (String) -> Unit,
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -76,7 +77,7 @@ fun QrScannerView(
                         imageAnalysis.setAnalyzer(executor) { proxy ->
                             if (!decodedOnce.get()) {
                                 decodeProxy(reader, proxy)?.let { text ->
-                                    if (decodedOnce.compareAndSet(false, true)) {
+                                    if (acceptQr(text) && decodedOnce.compareAndSet(false, true)) {
                                         ContextCompat.getMainExecutor(ctx).execute {
                                             onQrDetected(text)
                                         }

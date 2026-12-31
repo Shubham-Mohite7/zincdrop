@@ -8,6 +8,7 @@ pub mod transfer;
 
 use crate::error::ZincError;
 use crate::protocol::PROTOCOL_VERSION;
+use crate::socket::create_tuned_listener;
 use crate::speed_test::SpeedTestResult;
 use crate::transfer::{AcceptedFileFd, IncomingFileOffer, OutgoingFileFd, TransferSummary};
 use std::net::SocketAddr;
@@ -145,7 +146,7 @@ pub fn run_speed_test_client(
             .map_err(|_| ZincError::InvalidArgument {
                 reason: format!("invalid peer address: {peer_addr}:{port}"),
             })?;
-    let (cancel, _notify) = reset_cancel_signals();
+    let (cancel, notify) = reset_cancel_signals();
     let cb = Arc::new(move |sent, total, mbps| {
         listener.on_progress(sent, total, mbps);
     });
@@ -157,12 +158,13 @@ pub fn run_speed_test_client(
         chunk_size_bytes,
         encrypted,
         cancel,
+        notify,
         cb,
     ))
 }
 
 /// Runs an in-process localhost speed test (server + client on 127.0.0.1)
-/// so users can benchmark their device's Rust engine on a single phone.
+/// binding the listener synchronously before starting the client (zero race conditions).
 #[allow(clippy::too_many_arguments)]
 #[uniffi::export]
 pub fn run_loopback_speed_test(
@@ -173,22 +175,21 @@ pub fn run_loopback_speed_test(
     listener: Box<dyn TransferListener>,
 ) -> Result<SpeedTestResult, ZincError> {
     let key = crypto::generate_session_key()?;
-    let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let addr = probe.local_addr()?;
-    drop(probe);
-
     let (cancel, notify) = reset_cancel_signals();
     let cb = Arc::new(move |sent, total, mbps| {
         listener.on_progress(sent, total, mbps);
     });
 
     runtime().block_on(async move {
+        let tcp_listener = create_tuned_listener("127.0.0.1:0".parse().unwrap())?;
+        let addr = tcp_listener.local_addr()?;
+
         let cancel_s = cancel.clone();
         let notify_s = notify.clone();
         let key_s = key.clone();
         let server_task = tokio::spawn(async move {
-            speed_test::run_server(
-                addr,
+            speed_test::run_server_with_listener(
+                tcp_listener,
                 key_s,
                 streams,
                 chunk_size_bytes,
@@ -199,7 +200,7 @@ pub fn run_loopback_speed_test(
             )
             .await
         });
-        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
         let client_res = speed_test::run_client(
             addr,
             key,
@@ -208,11 +209,17 @@ pub fn run_loopback_speed_test(
             chunk_size_bytes,
             encrypted,
             cancel,
+            notify,
             cb,
         )
-        .await?;
-        let _ = server_task.await;
-        Ok(client_res)
+        .await;
+
+        if client_res.is_err() {
+            server_task.abort();
+        } else {
+            let _ = server_task.await;
+        }
+        client_res
     })
 }
 
@@ -234,7 +241,7 @@ pub fn send_files_with_fds(
             .map_err(|_| ZincError::InvalidArgument {
                 reason: format!("invalid peer address: {peer_addr}:{port}"),
             })?;
-    let (cancel, _notify) = reset_cancel_signals();
+    let (cancel, notify) = reset_cancel_signals();
     let cb = Arc::new(move |sent, total, mbps| {
         listener.on_progress(sent, total, mbps);
     });
@@ -246,6 +253,7 @@ pub fn send_files_with_fds(
         chunk_size_bytes,
         state_dir,
         cancel,
+        notify,
         cb,
     ))
 }
@@ -295,6 +303,8 @@ mod tests {
         decode_packed_small_files, encode_packed_small_files, sanitize_relative_path,
         validate_free_space,
     };
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::fd::IntoRawFd;
 
     #[test]
     fn blocks_path_traversal_and_unsafe_names() {
@@ -357,20 +367,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loopback_speed_test_encrypted() {
+    async fn loopback_speed_test_4_streams_encrypted() {
         let key = crypto::generate_session_key().unwrap();
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = probe.local_addr().unwrap();
-        drop(probe);
+        let listener = create_tuned_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
 
         let key_s = key.clone();
         let cancel_s = Arc::new(AtomicBool::new(false));
         let notify_s = Arc::new(Notify::new());
         let server = tokio::spawn(async move {
-            speed_test::run_server(
-                addr,
+            speed_test::run_server_with_listener(
+                listener,
                 key_s,
-                2,
+                4,
                 1024 * 1024,
                 true,
                 cancel_s,
@@ -380,24 +389,177 @@ mod tests {
             .await
         });
 
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         let cancel_c = Arc::new(AtomicBool::new(false));
+        let notify_c = Arc::new(Notify::new());
         let client_res = speed_test::run_client(
             addr,
             key,
-            8 * 1024 * 1024,
-            2,
+            16 * 1024 * 1024,
+            4,
             1024 * 1024,
             true,
             cancel_c,
+            notify_c,
             Arc::new(|_, _, _| {}),
         )
         .await
         .unwrap();
 
         let server_res = server.await.unwrap().unwrap();
-        assert_eq!(client_res.bytes_transferred, 8 * 1024 * 1024);
-        assert_eq!(server_res.bytes_transferred, 8 * 1024 * 1024);
+        assert_eq!(client_res.bytes_transferred, 16 * 1024 * 1024);
+        assert_eq!(server_res.bytes_transferred, 16 * 1024 * 1024);
         assert!(client_res.mb_per_sec > 0.0);
+    }
+
+    #[tokio::test]
+    async fn multi_stream_file_transfer_mixed_sizes_verified() {
+        let key = crypto::generate_session_key().unwrap();
+        let listener = create_tuned_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let tmp_dir = std::env::temp_dir().join("zincdrop_test_tx");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // Create 1 small file (12 KB) + 1 large file (3.5 MB) to exercise packing AND multi-stream chunks.
+        let src_small_path = tmp_dir.join("src_note.txt");
+        let src_large_path = tmp_dir.join("src_video.bin");
+        let small_bytes = vec![0x42u8; 12_345];
+        let large_bytes: Vec<u8> = (0..3_500_000).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src_small_path, &small_bytes).unwrap();
+        std::fs::write(&src_large_path, &large_bytes).unwrap();
+
+        let dst_small_path = tmp_dir.join("dst_note.txt");
+        let dst_large_path = tmp_dir.join("dst_video.bin");
+        let dst_small_clone = dst_small_path.clone();
+        let dst_large_clone = dst_large_path.clone();
+
+        let state_dir = tmp_dir.join("state").to_string_lossy().to_string();
+        let key_r = key.clone();
+        let cancel_r = Arc::new(AtomicBool::new(false));
+        let notify_r = Arc::new(Notify::new());
+        let state_r = state_dir.clone();
+
+        let receiver = tokio::spawn(async move {
+            transfer::receive_files_with_listener(
+                listener,
+                key_r,
+                500 * 1024 * 1024,
+                4,
+                1024 * 1024,
+                state_r,
+                cancel_r,
+                notify_r,
+                move |offers| {
+                    assert_eq!(offers.len(), 2);
+                    let f0 = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(&dst_small_clone)
+                        .unwrap();
+                    let f1 = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(&dst_large_clone)
+                        .unwrap();
+                    vec![
+                        AcceptedFileFd {
+                            file_index: 0,
+                            fd: f0.into_raw_fd(),
+                        },
+                        AcceptedFileFd {
+                            file_index: 1,
+                            fd: f1.into_raw_fd(),
+                        },
+                    ]
+                },
+                Arc::new(|_, _, _| {}),
+            )
+            .await
+        });
+
+        let src_f0 = std::fs::File::open(&src_small_path).unwrap();
+        let src_f1 = std::fs::File::open(&src_large_path).unwrap();
+        let outgoing = vec![
+            OutgoingFileFd {
+                fd: src_f0.into_raw_fd(),
+                relative_path: "src_note.txt".into(),
+                size: small_bytes.len() as u64,
+            },
+            OutgoingFileFd {
+                fd: src_f1.into_raw_fd(),
+                relative_path: "src_video.bin".into(),
+                size: large_bytes.len() as u64,
+            },
+        ];
+
+        let cancel_s = Arc::new(AtomicBool::new(false));
+        let notify_s = Arc::new(Notify::new());
+        let send_summary = transfer::send_files(
+            addr,
+            key,
+            outgoing,
+            4,
+            1024 * 1024,
+            state_dir,
+            cancel_s,
+            notify_s,
+            Arc::new(|_, _, _| {}),
+        )
+        .await
+        .unwrap();
+
+        let recv_summary = receiver.await.unwrap().unwrap();
+        assert!(send_summary.verified);
+        assert!(recv_summary.verified);
+        assert_eq!(recv_summary.files_transferred, 2);
+
+        let mut got_small = Vec::new();
+        let mut f_s = std::fs::File::open(&dst_small_path).unwrap();
+        f_s.seek(SeekFrom::Start(0)).unwrap();
+        f_s.read_to_end(&mut got_small).unwrap();
+        assert_eq!(got_small, small_bytes);
+
+        let got_large = std::fs::read(&dst_large_path).unwrap();
+        assert_eq!(got_large, large_bytes);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn instant_cancel_interrupts_accepting_server() {
+        let key = crypto::generate_session_key().unwrap();
+        let listener = create_tuned_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(Notify::new());
+        let cancel_t = cancel.clone();
+        let notify_t = notify.clone();
+
+        let srv = tokio::spawn(async move {
+            speed_test::run_server_with_listener(
+                listener,
+                key,
+                2,
+                1024 * 1024,
+                true,
+                cancel_t,
+                notify_t,
+                Arc::new(|_, _, _| {}),
+            )
+            .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        cancel.store(true, Ordering::SeqCst);
+        notify.notify_waiters();
+
+        let res = tokio::time::timeout(std::time::Duration::from_millis(400), srv)
+            .await
+            .expect("server must abort immediately on cancel")
+            .unwrap();
+        assert!(matches!(res, Err(ZincError::Cancelled)));
     }
 }
