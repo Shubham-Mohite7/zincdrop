@@ -1,60 +1,98 @@
 # Contributing to ZincDrop
 
-Thank you for your interest in contributing to ZincDrop. We welcome bug fixes, performance improvements, device compatibility fixes, and documentation updates.
+Thank you for your interest in contributing to **ZincDrop**. We welcome bug fixes, device compatibility improvements, Rust transfer-engine optimizations, UI/UX refinements, test coverage, and documentation updates.
 
-## Prerequisites
+> [!IMPORTANT]
+> If you have discovered a security or cryptographic issue, please do **not** open a public issue or pull request. Follow the private disclosure instructions in [SECURITY.md](SECURITY.md).
 
-Make sure your environment has:
+## Ways to Contribute
 
-- **JDK 17**
-- **Android SDK** (`compileSdk 37.1`, `build-tools 37.0.0`, `ndk 29.0.14206865`, `cmake 3.31.6`)
-- **Rust stable** with the `aarch64-linux-android` target (`rustup target add aarch64-linux-android`)
-- **cargo-ndk** (`cargo install cargo-ndk --locked`)
+- **Bug Fixes & OEM Compatibility:** Report or fix Wi-Fi Direct group creation, service discovery, or Android permission edge cases across different devices and Android versions (`minSdk 29` through `targetSdk 37`).
+- **Rust Transfer Engine:** Improve throughput, memory reuse, error handling, or unit test coverage in `rust/src/`.
+- **Compose UI & Accessibility:** Refine monochrome Jetpack Compose components, animations, or ergonomics in `app/src/main/java/com/example/zincdrop/ui/`.
+- **Documentation & Tests:** Improve guides, inline comments, or automated Kotlin/Rust test coverage.
+
+## Development Environment
+
+Make sure your local environment matches the toolchain pinned in CI:
+
+| Component | Version / Requirement |
+| :--- | :--- |
+| **JDK** | 17 (Temurin recommended) |
+| **Android SDK** | `compileSdk 37.1`, `build-tools 37.0.0` |
+| **Android NDK / CMake** | `ndk 29.0.14206865`, `cmake 3.31.6` |
+| **Rust** | `stable` with `rustfmt`, `clippy`, and target `aarch64-linux-android` |
+| **cargo-ndk** | `cargo install cargo-ndk --locked` |
 
 ## Getting Started
 
-1. Fork the repository on GitHub and clone your fork locally.
-2. Create a feature or fix branch from `main`:
+1. Fork `Shubham-Mohite7/zincdrop` on GitHub and clone your fork:
+   ```bash
+   git clone https://github.com/<your-username>/zincdrop.git
+   cd zincdrop
+   ```
+2. Add the upstream remote so you can stay in sync with `main`:
+   ```bash
+   git remote add upstream https://github.com/Shubham-Mohite7/zincdrop.git
+   ```
+3. Create a descriptive branch from `main` using a conventional prefix (`feat/`, `fix/`, `perf/`, `docs/`, `chore/`):
    ```bash
    git checkout -b fix/your-topic
    ```
-3. Make focused, well-tested changes.
 
-## Architectural Rules
+## Project Layout
 
-Please preserve these core invariants in all pull requests:
+```text
+zincdrop/
+├── app/                         # Android Kotlin + Jetpack Compose application (UI, Wi-Fi Direct, SAF, Service)
+│   └── src/main/java/com/example/zincdrop/
+├── rust/                        # Native Rust transfer engine (tokio, socket2, aws-lc-rs, blake3, uniffi)
+│   └── src/
+├── scripts/build-rust.sh        # Builds arm64-v8a libzincdrop_core.so and regenerates UniFFI Kotlin bindings
+├── gradle/libs.versions.toml    # Centralized Android/Kotlin dependency catalog
+└── .github/workflows/           # CI quality checks (quality.yml) and release APK builds (build-apk.yml)
+```
 
-1. **Zero-copy FFI boundary:** File bytes must stay inside the Rust engine via `ParcelFileDescriptor.detachFd()`. Never read or pass file payloads across Kotlin and Rust.
-2. **Always encrypted & verified:** Keep AES-256-GCM chunk encryption, HKDF-SHA256 per-stream keys, monotonic nonces, and BLAKE3 verification active.
-3. **Untrusted metadata:** Sanitize all incoming filenames and paths against traversal (`..`), absolute paths, control characters, and drive prefixes, and validate free space before consent.
-4. **Explicit receiver consent:** Never write incoming file bytes to storage before the receiver accepts the transfer.
-5. **Versioned permissions:** Handle `NEARBY_WIFI_DEVICES`, `ACCESS_LOCAL_NETWORK` (Android 17+), `ACCESS_FINE_LOCATION` (Android 12 and older), `CAMERA`, and `POST_NOTIFICATIONS` gracefully with clear rationale and denial recovery.
+## Architectural & Security Invariants
 
-## Local Verification Checklist
+Every pull request must preserve ZincDrop's core design guarantees:
 
-Run these checks before opening a pull request:
+1. **Zero-Copy FFI Boundary:** File bytes must stay inside the Rust engine via `ParcelFileDescriptor.detachFd()`. Never stream or copy file payloads across the Kotlin/Rust FFI boundary.
+2. **Always Encrypted & Integrity-Verified:** Keep `AES-256-GCM` chunk encryption, `HKDF-SHA256` per-session/per-stream key derivation, strictly monotonic 96-bit nonces, and `BLAKE3` verification active for all transfers.
+3. **Treat All Metadata as Untrusted:** Sanitize every incoming filename and relative path against path traversal (`..`), absolute paths, control characters, and drive prefixes, and validate available storage before user consent.
+4. **Explicit Receiver Consent:** Never write incoming file bytes to user storage before the receiver explicitly accepts the transfer.
+5. **API-Level Permissions:** Handle `NEARBY_WIFI_DEVICES` (Android 13+), `ACCESS_LOCAL_NETWORK` (Android 17+), `ACCESS_FINE_LOCATION` (Android 12 and older), `CAMERA`, and `POST_NOTIFICATIONS` with clear user rationale and graceful denial recovery.
+6. **Code Style:** Follow `.editorconfig` formatting conventions (4-space indentation, LF line endings, trailing newline).
+
+## Pre-PR Verification Checklist
+
+Run these checks locally before opening a pull request. The same Rust and Gradle wrapper checks are enforced automatically by CI (`Code Quality` and `Build ZincDrop APK`):
 
 ```bash
 # 1. Rust formatting, strict Clippy lints, and unit tests
 cd rust
 cargo fmt --check
 cargo clippy --lib -- -D warnings
-cargo test --lib
+cargo test --lib -- --nocapture
 cd ..
 
-# 2. Rebuild arm64-v8a native library and UniFFI Kotlin bindings (when Rust changes)
+# 2. Rebuild arm64-v8a native library and UniFFI Kotlin bindings (if Rust code changed)
 ./scripts/build-rust.sh
 
-# 3. Build R8-minified release APK
-./gradlew assembleRelease --no-daemon
+# 3. Verify Android Kotlin compilation
+./gradlew compileDebugKotlin --no-daemon
 ```
 
 ## Pull Request Process
 
-- Keep pull requests focused on a single bug fix or feature.
-- Do not commit generated binaries inside `app/src/main/jniLibs/` or `app/src/main/java/uniffi/` (CI rebuilds them cleanly from Rust).
-- Include test results and affected Android devices/API levels in your PR description.
+- Keep pull requests focused on a single fix, improvement, or feature.
+- Use clear commit and PR titles following Conventional Commits (for example, `fix(p2p): handle 5 GHz group fallback timeout` or `perf(rust): reuse aligned chunk buffers`).
+- Do **not** manually edit generated files under `app/src/main/java/uniffi/` or commit unverified prebuilt `.so` binaries; run `./scripts/build-rust.sh` only when intentionally updating Rust bindings, as CI also rebuilds `zincdrop_core` cleanly from `rust/`.
+- Describe the problem, your solution, local verification results, and the Android devices / API levels tested in the PR description.
+- All pull requests to `main` require passing CI checks (`Rust Format, Clippy & Unit Tests`, `Gradle Wrapper & Hygiene Checks`, `Build Rust Engine & Android APK`), resolved review conversations, and maintainer review.
 
-## Reporting Bugs or Suggesting Features
+## Community & Support
 
-Use the structured forms under [Issues](https://github.com/Shubham-Mohite7/zincdrop/issues). For security vulnerabilities, see [SECURITY.md](SECURITY.md).
+- **Code of Conduct:** All contributors are expected to uphold [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+- **Bug Reports & Feature Requests:** Open a structured issue via [GitHub Issues](https://github.com/Shubham-Mohite7/zincdrop/issues).
+- **General Support:** See [SUPPORT.md](SUPPORT.md).
