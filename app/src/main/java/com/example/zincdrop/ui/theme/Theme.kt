@@ -9,44 +9,61 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
-// Matched directly to the ZincDrop splash screen palette.
-val ZincCyan = Color(0xFF5AD2FF)
-val ZincViolet = Color(0xFFB18CFF)
-val ZincGreen = Color(0xFF30D158)
-val ZincRed = Color(0xFFFF453A)
-val ZincAmber = Color(0xFFFF9F0A)
-val ZincGlassBase = Color(0xD90E0E14) // argb(215, 14, 14, 20)
-val ZincGlassRim = Color(0x30FFFFFF)  // 0x30FFFFFF rim from splash tile
+/**
+ * Pure monochrome Apple Pro palette.
+ * Solid black canvas, elevated charcoal surfaces, crisp white accents, zero gradients.
+ */
+object ZincPalette {
+    val Canvas = Color(0xFF000000)
+    val Surface = Color(0xFF141414)
+    val SurfaceElevated = Color(0xFF1C1C1E)
+    val SurfaceMuted = Color(0xFF262629)
+    val Hairline = Color(0xFF2A2A2D)
 
-private val CosmicColors = darkColorScheme(
-    primary = ZincCyan,
-    onPrimary = Color(0xFF04131A),
-    primaryContainer = Color(0xFF142A36),
-    onPrimaryContainer = Color(0xFFD5F4FF),
-    secondary = ZincViolet,
-    onSecondary = Color(0xFF120B24),
-    background = Color(0xFF000000),
-    onBackground = Color(0xFFF5F5F7),
-    surface = ZincGlassBase,
-    onSurface = Color(0xFFF5F5F7),
-    surfaceVariant = Color(0xFF1D1D26),
-    onSurfaceVariant = Color(0xFFAEAEB2),
-    outlineVariant = ZincGlassRim,
-    error = ZincRed,
+    val LabelPrimary = Color(0xFFFFFFFF)
+    val LabelSecondary = Color(0xFF8E8E93)
+    val LabelTertiary = Color(0xFF58585E)
+
+    val Accent = Color(0xFFFFFFFF)
+    val OnAccent = Color(0xFF000000)
+
+    // Restrained semantic indicators used only for small status dots and destructive actions.
+    val StatusGreen = Color(0xFF30D158)
+    val StatusAmber = Color(0xFFFF9F0A)
+    val StatusRed = Color(0xFFFF453A)
+}
+
+private val MonochromeScheme = darkColorScheme(
+    primary = ZincPalette.Accent,
+    onPrimary = ZincPalette.OnAccent,
+    primaryContainer = ZincPalette.SurfaceMuted,
+    onPrimaryContainer = ZincPalette.LabelPrimary,
+    secondary = ZincPalette.LabelSecondary,
+    onSecondary = ZincPalette.Canvas,
+    background = ZincPalette.Canvas,
+    onBackground = ZincPalette.LabelPrimary,
+    surface = ZincPalette.Surface,
+    onSurface = ZincPalette.LabelPrimary,
+    surfaceVariant = ZincPalette.SurfaceMuted,
+    onSurfaceVariant = ZincPalette.LabelSecondary,
+    outline = ZincPalette.Hairline,
+    outlineVariant = ZincPalette.Hairline,
+    error = ZincPalette.StatusRed,
+    onError = Color.White,
 )
 
-private val ZincTypography = Typography(
+private val AppleProTypography = Typography(
     displaySmall = TextStyle(
-        fontSize = 32.sp,
-        lineHeight = 36.sp,
+        fontSize = 31.sp,
+        lineHeight = 35.sp,
         fontWeight = FontWeight.Bold,
-        letterSpacing = (-0.9).sp,
+        letterSpacing = (-0.8).sp,
     ),
     headlineMedium = TextStyle(
-        fontSize = 24.sp,
+        fontSize = 23.sp,
         lineHeight = 28.sp,
         fontWeight = FontWeight.SemiBold,
-        letterSpacing = (-0.5).sp,
+        letterSpacing = (-0.45).sp,
     ),
     titleLarge = TextStyle(
         fontSize = 19.sp,
@@ -56,7 +73,7 @@ private val ZincTypography = Typography(
     ),
     titleMedium = TextStyle(
         fontSize = 16.sp,
-        lineHeight = 20.sp,
+        lineHeight = 21.sp,
         fontWeight = FontWeight.SemiBold,
         letterSpacing = (-0.2).sp,
     ),
@@ -66,27 +83,30 @@ private val ZincTypography = Typography(
         fontWeight = FontWeight.Normal,
         letterSpacing = (-0.1).sp,
     ),
+    bodySmall = TextStyle(
+        fontSize = 13.sp,
+        lineHeight = 18.sp,
+        fontWeight = FontWeight.Normal,
+    ),
     labelMedium = TextStyle(
         fontSize = 12.sp,
         lineHeight = 16.sp,
         fontWeight = FontWeight.Medium,
-        letterSpacing = 0.1.sp,
+        letterSpacing = 0.05.sp,
     ),
     labelSmall = TextStyle(
         fontSize = 11.sp,
         lineHeight = 14.sp,
         fontWeight = FontWeight.SemiBold,
-        letterSpacing = 0.8.sp,
+        letterSpacing = 0.6.sp,
     ),
 )
 
 @Composable
-fun ZincDropTheme(
-    content: @Composable () -> Unit,
-) {
+fun ZincDropTheme(content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = CosmicColors,
-        typography = ZincTypography,
+        colorScheme = MonochromeScheme,
+        typography = AppleProTypography,
         content = content,
     )
 }

@@ -207,4 +207,22 @@ object ZincIcons {
             }
         }
     }
+
+    val ChevronRight: ImageVector by lazy {
+        icon("ChevronRight") {
+            strokePath {
+                moveTo(9.5f, 6.5f); lineTo(15f, 12f); lineTo(9.5f, 17.5f)
+            }
+        }
+    }
+
+    val Trash: ImageVector by lazy {
+        icon("Trash") {
+            strokePath {
+                moveTo(4.5f, 7f); lineTo(19.5f, 7f)
+                moveTo(9f, 7f); lineTo(9f, 4.5f); lineTo(15f, 4.5f); lineTo(15f, 7f)
+                moveTo(6.5f, 7f); lineTo(7.3f, 19.5f); lineTo(16.7f, 19.5f); lineTo(17.5f, 7f)
+            }
+        }
+    }
 }
