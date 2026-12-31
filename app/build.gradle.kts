@@ -53,6 +53,9 @@ android {
             )
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
+            } else {
+                // Keep release builds installable when CI signing secrets are not yet configured.
+                signingConfig = signingConfigs.getByName("debug")
             }
         }
     }
@@ -85,7 +88,6 @@ dependencies {
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.material3)
-    implementation(libs.androidx.compose.material.icons.extended)
     debugImplementation(libs.androidx.compose.ui.tooling)
 
     implementation(libs.zxing.core)

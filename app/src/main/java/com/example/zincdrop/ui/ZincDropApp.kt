@@ -37,23 +37,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
-import androidx.compose.material.icons.rounded.ArrowDownward
-import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.FolderCopy
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.Security
-import androidx.compose.material.icons.rounded.Speed
-import androidx.compose.material.icons.rounded.Storage
-import androidx.compose.material.icons.rounded.Sync
-import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.VerifiedUser
-import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -102,9 +85,9 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 
 private enum class ZincTab(val label: String, val icon: ImageVector) {
-    Transfer("Transfer", Icons.Rounded.Wifi),
-    Speed("Speed", Icons.Rounded.Speed),
-    Engine("Engine", Icons.Rounded.Tune),
+    Transfer("Transfer", ZincIcons.Wifi),
+    Speed("Speed", ZincIcons.Speed),
+    Engine("Engine", ZincIcons.Tune),
 }
 
 private data class SelectedFile(
@@ -458,7 +441,7 @@ fun ZincDropApp() {
                 ) {
                     Text("Scan Pairing QR", style = MaterialTheme.typography.titleLarge)
                     IconButton(onClick = { showScanner = false }) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Close scanner")
+                        Icon(ZincIcons.Close, contentDescription = "Close scanner")
                     }
                 }
             },
@@ -653,7 +636,7 @@ private fun TransferScreen(
                 AirDropRadarPulse(
                     active = radarActive,
                     accentColor = radarColor,
-                    centerIcon = Icons.Rounded.Wifi,
+                    centerIcon = ZincIcons.Wifi,
                     modifier = Modifier.size(132.dp),
                 )
                 Spacer(modifier = Modifier.height(6.dp))
@@ -695,7 +678,7 @@ private fun TransferScreen(
             HeroActionTile(
                 title = "Receive",
                 subtitle = "Host 5 GHz QR",
-                icon = Icons.Rounded.ArrowDownward,
+                icon = ZincIcons.ArrowDown,
                 accent = ZincGreen,
                 onClick = onStartReceive,
                 modifier = Modifier.weight(1f),
@@ -703,7 +686,7 @@ private fun TransferScreen(
             HeroActionTile(
                 title = "Send",
                 subtitle = "Scan peer QR",
-                icon = Icons.Rounded.ArrowUpward,
+                icon = ZincIcons.ArrowUp,
                 accent = MaterialTheme.colorScheme.primary,
                 onClick = onOpenScanner,
                 modifier = Modifier.weight(1f),
@@ -806,7 +789,7 @@ private fun TransferScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(
-                                Icons.AutoMirrored.Rounded.InsertDriveFile,
+                                ZincIcons.File,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(18.dp),
@@ -867,7 +850,7 @@ private fun TransferScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
-                            Icons.Rounded.FolderCopy,
+                            ZincIcons.Folder,
                             contentDescription = null,
                             tint = ZincIndigo,
                             modifier = Modifier.size(18.dp),
@@ -904,7 +887,7 @@ private fun TransferScreen(
             InsetGroupedSection(header = "One-to-Many Queue (${peerTargets.size})") {
                 peerTargets.forEachIndexed { idx, peer ->
                     GroupedInfoRow(
-                        icon = Icons.Rounded.Sync,
+                        icon = ZincIcons.Sync,
                         iconTint = MaterialTheme.colorScheme.primary,
                         label = peer.name,
                         value = peer.status,
@@ -974,7 +957,7 @@ private fun TransferScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(
-                        Icons.Rounded.CheckCircle,
+                        ZincIcons.CheckCircle,
                         contentDescription = null,
                         tint = ZincGreen,
                         modifier = Modifier.size(18.dp),
@@ -1089,7 +1072,7 @@ private fun SpeedTestScreen(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            Icons.Rounded.Lock,
+                            ZincIcons.Lock,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(18.dp),
@@ -1190,31 +1173,31 @@ private fun EngineScreen(streams: Int, chunkSizeMb: Int, encrypted: Boolean) {
     ) {
         InsetGroupedSection(header = "Rust Transfer Engine") {
             GroupedInfoRow(
-                icon = Icons.Rounded.Memory,
+                icon = ZincIcons.Chip,
                 iconTint = MaterialTheme.colorScheme.primary,
                 label = "Runtime",
                 value = "tokio + socket2",
             )
             GroupedInfoRow(
-                icon = Icons.Rounded.Security,
+                icon = ZincIcons.Shield,
                 iconTint = ZincGreen,
                 label = "Cipher",
                 value = if (encrypted) "AES-256-GCM" else "Disabled",
             )
             GroupedInfoRow(
-                icon = Icons.Rounded.VerifiedUser,
+                icon = ZincIcons.CheckCircle,
                 iconTint = ZincIndigo,
                 label = "Verification",
                 value = "BLAKE3",
             )
             GroupedInfoRow(
-                icon = Icons.Rounded.Bolt,
+                icon = ZincIcons.Bolt,
                 iconTint = ZincAmber,
                 label = "Boundary",
                 value = "detachFd() zero-copy",
             )
             GroupedInfoRow(
-                icon = Icons.Rounded.Storage,
+                icon = ZincIcons.Layers,
                 iconTint = MaterialTheme.colorScheme.primary,
                 label = "Active Tuning",
                 value = "$streams streams, ${chunkSizeMb} MB",
@@ -1224,19 +1207,19 @@ private fun EngineScreen(streams: Int, chunkSizeMb: Int, encrypted: Boolean) {
 
         InsetGroupedSection(header = "Capabilities") {
             GroupedInfoRow(
-                icon = Icons.Rounded.Wifi,
+                icon = ZincIcons.Wifi,
                 iconTint = ZincGreen,
                 label = "Pairing",
                 value = "5 GHz Wi-Fi Direct QR",
             )
             GroupedInfoRow(
-                icon = Icons.Rounded.FolderCopy,
+                icon = ZincIcons.Folder,
                 iconTint = ZincIndigo,
                 label = "Small Files",
                 value = "Packed under 256 KiB",
             )
             GroupedInfoRow(
-                icon = Icons.Rounded.Sync,
+                icon = ZincIcons.Sync,
                 iconTint = MaterialTheme.colorScheme.primary,
                 label = "Resume",
                 value = "Chunk index store",
