@@ -18,7 +18,7 @@
   <img src="https://img.shields.io/badge/Android-10--17%20(API%2029--37)-30D158?style=for-the-badge&logo=android&logoColor=30D158&labelColor=141418" alt="Android 10 to 17" />
   <img src="https://img.shields.io/badge/Rust-arm64--v8a-FFFFFF?style=for-the-badge&logo=rust&logoColor=FFFFFF&labelColor=141418" alt="Rust arm64-v8a" />
   <a href="LICENSE">
-    <img src="https://img.shields.io/badge/License-Ask%20First-FF453A?style=for-the-badge&labelColor=141418" alt="Ask First License" />
+    <img src="https://img.shields.io/badge/License-MIT-30D158?style=for-the-badge&labelColor=141418" alt="MIT License" />
   </a>
 </p>
 
@@ -228,9 +228,7 @@ Every merge to `main`:
 
 ### License
 
-**All Rights Reserved (Ask First).** You are welcome to inspect the code and download official releases.  
-Before copying, modifying, sharing, or distributing any part of ZincDrop, please request written permission from **Shubham Mohite** (`mohite.exe@gmail.com`).  
-See [LICENSE](LICENSE) and [SECURITY.md](SECURITY.md) for details.
+Released under the **MIT License**. See [LICENSE](LICENSE) and [SECURITY.md](SECURITY.md) for details.
 
 <sub>Built with Kotlin, Jetpack Compose, and Rust.</sub>
 
