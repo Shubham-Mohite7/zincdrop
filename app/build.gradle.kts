@@ -23,6 +23,26 @@ android {
         }
     }
 
+    val keystorePath = System.getenv("ZINCDROP_KEYSTORE_PATH")
+    val keystorePassword = System.getenv("ZINCDROP_KEYSTORE_PASSWORD")
+    val keyAlias = System.getenv("ZINCDROP_KEY_ALIAS")
+    val keyPassword = System.getenv("ZINCDROP_KEY_PASSWORD")
+    val hasReleaseSigning = !keystorePath.isNullOrBlank() &&
+        !keystorePassword.isNullOrBlank() &&
+        !keyAlias.isNullOrBlank() &&
+        !keyPassword.isNullOrBlank()
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(keystorePath!!)
+                storePassword = keystorePassword
+                this.keyAlias = keyAlias
+                this.keyPassword = keyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -31,6 +51,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

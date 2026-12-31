@@ -12,3 +12,19 @@ Fast, direct Android-to-Android file sharing with no router, internet, account, 
 2. Single and multiple file transfer with a foreground service
 3. AES-256-GCM encryption, BLAKE3 verification, and chunk-level resume
 4. Stream tuning (1, 2, 4 streams), one-to-many sending, and folder sync
+
+## Building Locally
+
+```bash
+./scripts/build-rust.sh
+./gradlew assembleDebug
+```
+
+## Signed Release APKs (GitHub Actions)
+
+Every push to `main` publishes a prerelease with `SHA256SUMS.txt`, and every `v*` tag publishes a full release. To switch CI from debug APKs to signed release APKs, add these GitHub repository secrets:
+
+- `KEYSTORE_BASE64`: base64-encoded `.jks` keystore (`base64 -i zincdrop-release.jks | pbcopy`)
+- `ZINCDROP_KEYSTORE_PASSWORD`
+- `ZINCDROP_KEY_ALIAS`
+- `ZINCDROP_KEY_PASSWORD`
