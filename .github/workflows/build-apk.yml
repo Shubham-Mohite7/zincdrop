@@ -71,11 +71,34 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "9.6.0"
 
-      - name: Build debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Decode release keystore (if configured)
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          ZINCDROP_KEYSTORE_PASSWORD: ${{ secrets.ZINCDROP_KEYSTORE_PASSWORD }}
+          ZINCDROP_KEY_ALIAS: ${{ secrets.ZINCDROP_KEY_ALIAS }}
+          ZINCDROP_KEY_PASSWORD: ${{ secrets.ZINCDROP_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$ZINCDROP_KEYSTORE_PASSWORD" ] && [ -n "$ZINCDROP_KEY_ALIAS" ] && [ -n "$ZINCDROP_KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/zincdrop-release.jks"
+            echo "ZINCDROP_KEYSTORE_PATH=${RUNNER_TEMP}/zincdrop-release.jks" >> "$GITHUB_ENV"
+            echo "ZINCDROP_KEYSTORE_PASSWORD=${ZINCDROP_KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "ZINCDROP_KEY_ALIAS=${ZINCDROP_KEY_ALIAS}" >> "$GITHUB_ENV"
+            echo "ZINCDROP_KEY_PASSWORD=${ZINCDROP_KEY_PASSWORD}" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build APK
+        run: |
+          chmod +x ./gradlew
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            ./gradlew assembleRelease --no-daemon --stacktrace
+          else
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          fi
 
       - name: Package APK and SHA-256 checksum
         id: package
@@ -89,8 +112,14 @@ jobs:
             PRERELEASE="true"
           fi
           mkdir -p dist
-          APK_NAME="zincdrop-${TAG}-arm64-v8a.apk"
-          cp app/build/outputs/apk/debug/app-debug.apk "dist/${APK_NAME}"
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            SRC_APK="app/build/outputs/apk/release/app-release.apk"
+            APK_NAME="zincdrop-${TAG}-arm64-v8a.apk"
+          else
+            SRC_APK="app/build/outputs/apk/debug/app-debug.apk"
+            APK_NAME="zincdrop-${TAG}-arm64-v8a-debug.apk"
+          fi
+          cp "${SRC_APK}" "dist/${APK_NAME}"
           (cd dist && sha256sum "${APK_NAME}" > SHA256SUMS.txt)
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
