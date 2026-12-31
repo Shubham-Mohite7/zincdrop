@@ -78,9 +78,11 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
-      - name: Run Rust unit tests
+      - name: Run Rust formatting, lints, and unit tests
         working-directory: rust
-        run: cargo test --lib -- --nocapture
+        run: |
+          cargo clippy --lib -- -D warnings
+          cargo test --lib -- --nocapture
 
       - name: Build arm64-v8a native library and UniFFI Kotlin bindings
         run: |
