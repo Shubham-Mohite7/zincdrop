@@ -6,13 +6,19 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,11 +41,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.FolderCopy
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -72,7 +85,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.example.zincdrop.engine.EngineBridge
 import com.example.zincdrop.engine.EngineProgress
 import com.example.zincdrop.engine.PeerTarget
@@ -82,8 +94,9 @@ import com.example.zincdrop.p2p.P2pState
 import com.example.zincdrop.p2p.WifiDirectController
 import com.example.zincdrop.permissions.PermissionHelper
 import com.example.zincdrop.qr.QrCodeGenerator
+import com.example.zincdrop.ui.theme.ZincAmber
 import com.example.zincdrop.ui.theme.ZincGreen
-import com.example.zincdrop.ui.theme.ZincOrange
+import com.example.zincdrop.ui.theme.ZincIndigo
 import com.example.zincdrop.ui.theme.ZincRed
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -135,9 +148,8 @@ fun ZincDropApp() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         permissionTick++
-        val denied = results.filterValues { !it }.keys
-        deniedPermissionNote = if (denied.isNotEmpty()) {
-            "Some permissions were denied. Tap Allow next to each item when you need that feature."
+        deniedPermissionNote = if (results.values.any { !it }) {
+            "Some permissions were declined. You can allow them anytime to enable that feature."
         } else {
             null
         }
@@ -179,9 +191,12 @@ fun ZincDropApp() {
 
             AnimatedContent(
                 targetState = currentTab,
-                transitionSpec = { fadeIn() togetherWith fadeOut() },
+                transitionSpec = {
+                    (fadeIn(tween(220)) + scaleIn(initialScale = 0.98f, animationSpec = tween(220))) togetherWith
+                        fadeOut(tween(150))
+                },
                 modifier = Modifier.weight(1f),
-                label = "tabContent",
+                label = "tabTransition",
             ) { tab ->
                 when (tab) {
                     ZincTab.Transfer -> TransferScreen(
@@ -213,11 +228,7 @@ fun ZincDropApp() {
                         onPickFiles = { filePickerLauncher.launch(arrayOf("*/*")) },
                         onSendFiles = {
                             val key = activeSessionKey ?: activeQrPayload?.sessionKey
-                            val peerIp = when (val s = p2pState) {
-                                is P2pState.Connected -> s.groupOwnerIp
-                                is P2pState.GroupReady -> s.groupOwnerIp
-                                else -> "192.168.49.1"
-                            }
+                            val peerIp = resolvePeerIp(p2pState)
                             if (key != null && selectedFiles.isNotEmpty()) {
                                 scope.launch {
                                     engineBridge.sendFiles(
@@ -246,15 +257,10 @@ fun ZincDropApp() {
                         onSyncFolder = {
                             val key = activeSessionKey ?: activeQrPayload?.sessionKey
                             val folder = selectedFolderUri
-                            val peerIp = when (val s = p2pState) {
-                                is P2pState.Connected -> s.groupOwnerIp
-                                is P2pState.GroupReady -> s.groupOwnerIp
-                                else -> "192.168.49.1"
-                            }
                             if (key != null && folder != null) {
                                 scope.launch {
                                     engineBridge.syncFolder(
-                                        peerAddr = peerIp,
+                                        peerAddr = resolvePeerIp(p2pState),
                                         port = PairingPayload.DEFAULT_PORT,
                                         sessionKey = key,
                                         treeUri = folder,
@@ -284,21 +290,23 @@ fun ZincDropApp() {
                     )
 
                     ZincTab.Speed -> SpeedTestScreen(
-                        p2pState = p2pState,
                         streams = streams,
                         chunkSizeMb = chunkSizeMb,
                         encrypted = encrypted,
                         measuredMbps = engineProgress.mbPerSec.takeIf { it > 0.0 },
                         progress = if (engineProgress.totalBytes > 0L) {
-                            (engineProgress.bytesTransferred.toFloat() / engineProgress.totalBytes.toFloat()).coerceIn(0f, 1f)
-                        } else if (engineProgress.active) 0.1f else 0f,
+                            (engineProgress.bytesTransferred.toFloat() / engineProgress.totalBytes.toFloat())
+                                .coerceIn(0f, 1f)
+                        } else if (engineProgress.active) 0.12f else 0f,
                         statusText = engineProgress.status,
                         sweepResults = sweepResults,
                         onStreamsChange = { streams = it },
                         onChunkSizeChange = { chunkSizeMb = it },
                         onEncryptedChange = { encrypted = it },
                         onRunServer = {
-                            val key = activeSessionKey ?: PairingPayload.generateRandom().sessionKey.also { activeSessionKey = it }
+                            val key = activeSessionKey ?: PairingPayload.generateRandom().sessionKey.also {
+                                activeSessionKey = it
+                            }
                             scope.launch {
                                 engineBridge.hostSpeedTest(
                                     port = PairingPayload.DEFAULT_PORT,
@@ -310,15 +318,12 @@ fun ZincDropApp() {
                             }
                         },
                         onRunClient = {
-                            val key = activeSessionKey ?: PairingPayload.generateRandom().sessionKey.also { activeSessionKey = it }
-                            val peerIp = when (val s = p2pState) {
-                                is P2pState.Connected -> s.groupOwnerIp
-                                is P2pState.GroupReady -> s.groupOwnerIp
-                                else -> "192.168.49.1"
+                            val key = activeSessionKey ?: PairingPayload.generateRandom().sessionKey.also {
+                                activeSessionKey = it
                             }
                             scope.launch {
                                 engineBridge.runSpeedTest(
-                                    peerAddr = peerIp,
+                                    peerAddr = resolvePeerIp(p2pState),
                                     port = PairingPayload.DEFAULT_PORT,
                                     sessionKey = key,
                                     totalMb = 64L,
@@ -329,16 +334,13 @@ fun ZincDropApp() {
                             }
                         },
                         onRunSweep = {
-                            val key = activeSessionKey ?: PairingPayload.generateRandom().sessionKey.also { activeSessionKey = it }
-                            val peerIp = when (val s = p2pState) {
-                                is P2pState.Connected -> s.groupOwnerIp
-                                is P2pState.GroupReady -> s.groupOwnerIp
-                                else -> "192.168.49.1"
+                            val key = activeSessionKey ?: PairingPayload.generateRandom().sessionKey.also {
+                                activeSessionKey = it
                             }
                             sweepResults = emptyList()
                             scope.launch {
                                 engineBridge.runStreamSweep(
-                                    peerAddr = peerIp,
+                                    peerAddr = resolvePeerIp(p2pState),
                                     port = PairingPayload.DEFAULT_PORT,
                                     sessionKey = key,
                                     totalMb = 32L,
@@ -358,12 +360,13 @@ fun ZincDropApp() {
                     )
                 }
             }
-
-            Spacer(modifier = Modifier.height(84.dp))
         }
 
-        FloatingPillNav(
-            currentTab = currentTab,
+        FloatingDockNav(
+            items = ZincTab.entries,
+            selected = currentTab,
+            iconFor = { it.icon },
+            labelFor = { it.label },
             onSelect = { currentTab = it },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -375,14 +378,18 @@ fun ZincDropApp() {
         val ready = p2pState as P2pState.GroupReady
         AlertDialog(
             onDismissRequest = {
+                engineBridge.cancel()
                 activeQrPayload = null
                 activeQrBitmap = null
                 p2pController.disconnect()
             },
             containerColor = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(28.dp),
+            shape = RoundedCornerShape(30.dp),
             title = {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
                     Text("Ready to Receive", style = MaterialTheme.typography.titleLarge)
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
@@ -393,11 +400,14 @@ fun ZincDropApp() {
                 }
             },
             text = {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
                     Surface(
                         color = Color.White,
-                        shape = RoundedCornerShape(20.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        shape = RoundedCornerShape(22.dp),
+                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
                     ) {
                         Image(
                             bitmap = activeQrBitmap!!.asImageBitmap(),
@@ -407,20 +417,28 @@ fun ZincDropApp() {
                                 .size(220.dp),
                         )
                     }
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(14.dp))
                     Text(
-                        "Scan this QR code on the sending phone. No router or internet required.",
+                        "Point the sending phone's camera at this code. Direct link, no router or internet.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    activeQrPayload = null
-                    activeQrBitmap = null
-                    p2pController.disconnect()
-                }) {
+                Button(
+                    onClick = {
+                        engineBridge.cancel()
+                        activeQrPayload = null
+                        activeQrBitmap = null
+                        p2pController.disconnect()
+                    },
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                    ),
+                ) {
                     Text("Stop Hosting")
                 }
             },
@@ -431,7 +449,7 @@ fun ZincDropApp() {
         AlertDialog(
             onDismissRequest = { showScanner = false },
             containerColor = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(28.dp),
+            shape = RoundedCornerShape(30.dp),
             title = {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -449,7 +467,7 @@ fun ZincDropApp() {
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(1f)
-                        .clip(RoundedCornerShape(20.dp))
+                        .clip(RoundedCornerShape(22.dp))
                         .background(Color.Black),
                 ) {
                     QrScannerView { raw ->
@@ -484,7 +502,7 @@ fun ZincDropApp() {
         AlertDialog(
             onDismissRequest = { engineBridge.respondToOffer(false) },
             containerColor = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(28.dp),
+            shape = RoundedCornerShape(30.dp),
             title = {
                 Text("Incoming Transfer", style = MaterialTheme.typography.titleLarge)
             },
@@ -493,20 +511,21 @@ fun ZincDropApp() {
                     Text(
                         "${offer.files.size} file(s)  |  ${formatBytes(totalSize)}",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = FontWeight.SemiBold,
                     )
-                    Spacer(modifier = Modifier.height(4.dp))
+                    Spacer(modifier = Modifier.height(2.dp))
                     offer.files.take(6).forEach { f ->
                         Text(
                             "${f.relativePath} (${formatBytes(f.size.toLong())})",
                             style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        "No files are written until you accept. All chunks are encrypted with AES-256-GCM and verified with BLAKE3.",
+                        "Encrypted with AES-256-GCM and verified with BLAKE3. Nothing is written until you accept.",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -529,21 +548,27 @@ fun ZincDropApp() {
     }
 }
 
+private fun resolvePeerIp(state: P2pState): String = when (state) {
+    is P2pState.Connected -> state.groupOwnerIp
+    is P2pState.GroupReady -> state.groupOwnerIp
+    else -> "192.168.49.1"
+}
+
 @Composable
 private fun TopHeader(p2pState: P2pState) {
     val (label, dotColor) = when (p2pState) {
-        is P2pState.Idle -> "Offline Ready" to MaterialTheme.colorScheme.onSurfaceVariant
-        is P2pState.CreatingGroup -> "Starting ${p2pState.bandLabel}" to ZincOrange
-        is P2pState.GroupReady -> "${p2pState.bandLabel} Ready" to ZincGreen
-        is P2pState.Connecting -> "Connecting" to ZincOrange
-        is P2pState.Connected -> "Connected" to ZincGreen
-        is P2pState.Error -> "Issue" to ZincRed
+        is P2pState.Idle -> "Ready" to MaterialTheme.colorScheme.onSurfaceVariant
+        is P2pState.CreatingGroup -> "Starting ${p2pState.bandLabel}" to ZincAmber
+        is P2pState.GroupReady -> "${p2pState.bandLabel} Live" to ZincGreen
+        is P2pState.Connecting -> "Pairing" to ZincAmber
+        is P2pState.Connected -> "Paired" to ZincGreen
+        is P2pState.Error -> "Offline" to ZincRed
     }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 14.dp),
+            .padding(horizontal = 20.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -555,7 +580,7 @@ private fun TopHeader(p2pState: P2pState) {
         Surface(
             color = MaterialTheme.colorScheme.surface,
             shape = CircleShape,
-            border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant),
+            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -563,7 +588,7 @@ private fun TopHeader(p2pState: P2pState) {
             ) {
                 Box(
                     modifier = Modifier
-                        .size(8.dp)
+                        .size(7.dp)
                         .clip(CircleShape)
                         .background(dotColor),
                 )
@@ -599,6 +624,18 @@ private fun TransferScreen(
     peerTargets: List<PeerTarget>,
     onSendToAllPeers: () -> Unit,
 ) {
+    val radarActive = p2pState is P2pState.GroupReady ||
+        p2pState is P2pState.CreatingGroup ||
+        p2pState is P2pState.Connecting ||
+        p2pState is P2pState.Connected ||
+        engineProgress.active
+
+    val radarColor = when (p2pState) {
+        is P2pState.GroupReady, is P2pState.Connected -> ZincGreen
+        is P2pState.Error -> ZincRed
+        else -> MaterialTheme.colorScheme.primary
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -606,19 +643,64 @@ private fun TransferScreen(
             .padding(horizontal = 20.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
+        GlassSurfaceCard {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 18.dp, horizontal = 18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                AirDropRadarPulse(
+                    active = radarActive,
+                    accentColor = radarColor,
+                    centerIcon = Icons.Rounded.Wifi,
+                    modifier = Modifier.size(132.dp),
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = when (p2pState) {
+                        is P2pState.Idle -> "Direct Peer-to-Peer"
+                        is P2pState.CreatingGroup -> "Creating ${p2pState.bandLabel} Group"
+                        is P2pState.GroupReady -> "Hosting on ${p2pState.bandLabel}"
+                        is P2pState.Connecting -> "Joining ${p2pState.networkName}"
+                        is P2pState.Connected -> "Connected to ${p2pState.networkName}"
+                        is P2pState.Error -> "Connection Interrupted"
+                    },
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = when (p2pState) {
+                        is P2pState.Connected -> "Peer ${p2pState.groupOwnerIp}  |  AES-256-GCM"
+                        is P2pState.Error -> p2pState.message
+                        else -> "No router, internet, account, or server"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (p2pState is P2pState.Connected) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    TextButton(onClick = onDisconnect) {
+                        Text("Disconnect", color = ZincRed)
+                    }
+                }
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            HeroActionCard(
+            HeroActionTile(
                 title = "Receive",
-                subtitle = "Create 5 GHz QR",
+                subtitle = "Host 5 GHz QR",
                 icon = Icons.Rounded.ArrowDownward,
                 accent = ZincGreen,
                 onClick = onStartReceive,
                 modifier = Modifier.weight(1f),
             )
-            HeroActionCard(
+            HeroActionTile(
                 title = "Send",
                 subtitle = "Scan peer QR",
                 icon = Icons.Rounded.ArrowUpward,
@@ -628,166 +710,189 @@ private fun TransferScreen(
             )
         }
 
-        if (p2pState is P2pState.Connected || p2pState is P2pState.Error) {
-            AppleCard {
-                when (p2pState) {
-                    is P2pState.Connected -> {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("Paired over Wi-Fi Direct", style = MaterialTheme.typography.titleMedium)
-                                Text(
-                                    "Peer ${p2pState.groupOwnerIp}  |  ${p2pState.networkName}",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            TextButton(onClick = onDisconnect) {
-                                Text("Disconnect", color = ZincRed)
+        AnimatedVisibility(
+            visible = engineProgress.active || engineProgress.bytesTransferred > 0L,
+            enter = fadeIn() + slideInVertically { it / 4 },
+            exit = fadeOut(),
+        ) {
+            val fraction by animateFloatAsState(
+                targetValue = if (engineProgress.totalBytes > 0L) {
+                    (engineProgress.bytesTransferred.toFloat() / engineProgress.totalBytes.toFloat())
+                        .coerceIn(0f, 1f)
+                } else {
+                    0f
+                },
+                animationSpec = spring(stiffness = Spring.StiffnessLow),
+                label = "transferProgress",
+            )
+            GlassSurfaceCard {
+                Column(modifier = Modifier.padding(18.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = engineProgress.status,
+                            style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (engineProgress.active) {
+                            TextButton(onClick = onCancelTransfer) {
+                                Text("Stop", color = ZincRed)
                             }
                         }
                     }
-                    is P2pState.Error -> {
-                        Text("Connection issue", style = MaterialTheme.typography.titleMedium, color = ZincRed)
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(p2pState.message, style = MaterialTheme.typography.bodyMedium)
+                    if (engineProgress.totalBytes > 0L) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        LinearProgressIndicator(
+                            progress = { fraction },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(CircleShape),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                        )
                     }
-                    else -> Unit
                 }
             }
         }
 
-        AppleCard {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Files to Send", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        if (selectedFiles.isEmpty()) "Select one or more files using Android SAF"
-                        else "${selectedFiles.size} selected  |  ${formatBytes(selectedFiles.sumOf { it.sizeBytes })}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Button(
-                    onClick = onPickFiles,
-                    shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+        GlassSurfaceCard {
+            Column(modifier = Modifier.padding(18.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text("Choose")
-                }
-            }
-            if (selectedFiles.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(10.dp))
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-                Spacer(modifier = Modifier.height(8.dp))
-                selectedFiles.take(5).forEach { f ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Rounded.InsertDriveFile,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Files", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            f.name,
-                            style = MaterialTheme.typography.bodyMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            formatBytes(f.sizeBytes),
+                            text = if (selectedFiles.isEmpty()) {
+                                "Choose one or more files"
+                            } else {
+                                "${selectedFiles.size} selected  |  ${formatBytes(selectedFiles.sumOf { it.sizeBytes })}"
+                            },
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TextButton(onClick = onClearFiles) {
-                        Text("Clear")
-                    }
                     Button(
-                        onClick = onSendFiles,
+                        onClick = onPickFiles,
                         shape = CircleShape,
-                        enabled = !engineProgress.active,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.primary,
+                        ),
+                        elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp),
                     ) {
-                        Text("Send Selected")
+                        Text("Choose", fontWeight = FontWeight.SemiBold)
                     }
                 }
-            }
-        }
 
-        if (engineProgress.active || engineProgress.bytesTransferred > 0L) {
-            AppleCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        engineProgress.status,
-                        style = MaterialTheme.typography.titleMedium,
-                        modifier = Modifier.weight(1f),
+                if (selectedFiles.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
                     )
-                    if (engineProgress.active) {
-                        TextButton(onClick = onCancelTransfer) {
-                            Text("Stop", color = ZincRed)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    selectedFiles.take(5).forEach { f ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.InsertDriveFile,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                f.name,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                formatBytes(f.sizeBytes),
+                                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(onClick = onClearFiles) {
+                            Text("Clear", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Button(
+                            onClick = onSendFiles,
+                            shape = CircleShape,
+                            enabled = !engineProgress.active,
+                        ) {
+                            Text("Send Selected")
                         }
                     }
                 }
-                if (engineProgress.totalBytes > 0L) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    LinearProgressIndicator(
-                        progress = {
-                            (engineProgress.bytesTransferred.toFloat() / engineProgress.totalBytes.toFloat()).coerceIn(0f, 1f)
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(CircleShape),
-                    )
-                }
             }
         }
 
-        AppleCard {
+        GlassSurfaceCard {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(18.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Folder Sync", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        if (selectedFolderUri == null) "Pick a folder to sync with relative paths"
-                        else "Folder selected and ready",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(ZincIndigo.copy(alpha = 0.14f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.Rounded.FolderCopy,
+                            contentDescription = null,
+                            tint = ZincIndigo,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column {
+                        Text("Folder Sync", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            text = if (selectedFolderUri == null) "Preserve directory layout" else "Ready to sync",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = onPickFolder, shape = CircleShape) {
                         Text("Pick")
                     }
                     if (selectedFolderUri != null) {
-                        Button(onClick = onSyncFolder, shape = CircleShape, enabled = !engineProgress.active) {
+                        Button(
+                            onClick = onSyncFolder,
+                            shape = CircleShape,
+                            enabled = !engineProgress.active,
+                        ) {
                             Text("Sync")
                         }
                     }
@@ -796,86 +901,137 @@ private fun TransferScreen(
         }
 
         if (peerTargets.size > 1) {
-            AppleCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text("One-to-Many (${peerTargets.size} peers)", style = MaterialTheme.typography.titleMedium)
+            InsetGroupedSection(header = "One-to-Many Queue (${peerTargets.size})") {
+                peerTargets.forEachIndexed { idx, peer ->
+                    GroupedInfoRow(
+                        icon = Icons.Rounded.Sync,
+                        iconTint = MaterialTheme.colorScheme.primary,
+                        label = peer.name,
+                        value = peer.status,
+                        showDivider = idx < peerTargets.lastIndex,
+                    )
+                }
+                Box(modifier = Modifier.padding(12.dp)) {
                     Button(
                         onClick = onSendToAllPeers,
+                        modifier = Modifier.fillMaxWidth(),
                         shape = CircleShape,
                         enabled = selectedFiles.isNotEmpty() && !engineProgress.active,
                     ) {
-                        Text("Send All")
+                        Text("Send to All Peers")
                     }
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-                peerTargets.forEach { peer ->
-                    InfoRow(peer.name, peer.status)
                 }
             }
         }
 
         if (missingPermissions.isNotEmpty()) {
-            AppleCard {
-                Text("Permissions", style = MaterialTheme.typography.titleMedium)
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    deniedNote ?: "Each permission below is requested only for direct phone-to-phone transfers.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (deniedNote != null) ZincRed else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                missingPermissions.forEachIndexed { idx, (title, rationale) ->
-                    Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                        Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            rationale,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+            GlassSurfaceCard {
+                Column(modifier = Modifier.padding(18.dp)) {
+                    Text("Permissions Needed", style = MaterialTheme.typography.titleMedium)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = deniedNote
+                            ?: "Used strictly for direct Wi-Fi Direct pairing and QR scanning.",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (deniedNote != null) ZincRed else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    missingPermissions.forEachIndexed { idx, (title, rationale) ->
+                        Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                            Text(
+                                title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                rationale,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (idx < missingPermissions.lastIndex) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(vertical = 6.dp),
+                                thickness = 0.5.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                            )
+                        }
                     }
-                    if (idx < missingPermissions.lastIndex) {
-                        HorizontalDivider(
-                            modifier = Modifier.padding(vertical = 6.dp),
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                        )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(
+                        onClick = onRequestPermissions,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = CircleShape,
+                    ) {
+                        Text("Continue")
                     }
-                }
-                Spacer(modifier = Modifier.height(10.dp))
-                Button(
-                    onClick = onRequestPermissions,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = CircleShape,
-                ) {
-                    Text("Allow Permissions")
                 }
             }
         } else {
-            AppleCard {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+            GlassSurfaceCard {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Icon(
                         Icons.Rounded.CheckCircle,
                         contentDescription = null,
                         tint = ZincGreen,
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(18.dp),
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        "All pairing permissions granted",
-                        style = MaterialTheme.typography.bodyMedium,
+                        "All pairing permissions ready",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
+        }
+
+        Spacer(modifier = Modifier.height(92.dp))
+    }
+}
+
+@Composable
+private fun HeroActionTile(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    accent: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    GlassSurfaceCard(modifier = modifier, onClick = onClick) {
+        Column(modifier = Modifier.padding(18.dp)) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(accent.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+            Spacer(modifier = Modifier.height(18.dp))
+            Text(title, style = MaterialTheme.typography.titleLarge)
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
 
 @Composable
 private fun SpeedTestScreen(
-    p2pState: P2pState,
     streams: Int,
     chunkSizeMb: Int,
     encrypted: Boolean,
@@ -897,83 +1053,52 @@ private fun SpeedTestScreen(
             .padding(horizontal = 20.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        AppleCard {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Text(
-                    "MEMORY-TO-MEMORY SPEED",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = measuredMbps?.let { String.format(Locale.US, "%.1f", it) } ?: "0.0",
-                    fontSize = 54.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-1.5).sp,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    "MB/s",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(modifier = Modifier.height(14.dp))
-                LinearProgressIndicator(
-                    progress = { progress },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(6.dp)
-                        .clip(CircleShape),
-                    color = MaterialTheme.colorScheme.primary,
-                    trackColor = MaterialTheme.colorScheme.surfaceVariant,
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                Text(
-                    statusText,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+        GlassSurfaceCard {
+            SpeedGaugeRing(
+                mbPerSec = measuredMbps,
+                progress = progress,
+                statusText = statusText,
+                modifier = Modifier.padding(vertical = 12.dp),
+            )
         }
 
-        AppleCard {
-            Text("Parallel TCP Streams", style = MaterialTheme.typography.titleMedium)
-            Spacer(modifier = Modifier.height(8.dp))
-            SegmentedRow(
-                options = listOf(1, 2, 4),
-                selected = streams,
-                label = { "$it ${if (it == 1) "stream" else "streams"}" },
-                onSelect = onStreamsChange,
-            )
-            Spacer(modifier = Modifier.height(14.dp))
-            Text("Chunk Size", style = MaterialTheme.typography.titleMedium)
-            Spacer(modifier = Modifier.height(8.dp))
-            SegmentedRow(
-                options = listOf(1, 2, 4),
-                selected = chunkSizeMb,
-                label = { "$it MB" },
-                onSelect = onChunkSizeChange,
-            )
-            Spacer(modifier = Modifier.height(14.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        Icons.Rounded.Lock,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("AES-256-GCM encryption", style = MaterialTheme.typography.bodyMedium)
+        GlassSurfaceCard {
+            Column(modifier = Modifier.padding(18.dp)) {
+                Text("Parallel TCP Streams", style = MaterialTheme.typography.titleMedium)
+                Spacer(modifier = Modifier.height(10.dp))
+                AppleSegmentedControl(
+                    options = listOf(1, 2, 4),
+                    selected = streams,
+                    label = { "$it ${if (it == 1) "stream" else "streams"}" },
+                    onSelect = onStreamsChange,
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+                Text("Chunk Size", style = MaterialTheme.typography.titleMedium)
+                Spacer(modifier = Modifier.height(10.dp))
+                AppleSegmentedControl(
+                    options = listOf(1, 2, 4),
+                    selected = chunkSizeMb,
+                    label = { "$it MB" },
+                    onSelect = onChunkSizeChange,
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("AES-256-GCM encryption", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    Switch(checked = encrypted, onCheckedChange = onEncryptedChange)
                 }
-                Switch(checked = encrypted, onCheckedChange = onEncryptedChange)
             }
         }
 
@@ -983,24 +1108,29 @@ private fun SpeedTestScreen(
         ) {
             OutlinedButton(
                 onClick = onRunServer,
-                modifier = Modifier.weight(1f).height(52.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(50.dp),
                 shape = CircleShape,
             ) {
-                Text("Host Receiver")
+                Text("Host Receiver", fontWeight = FontWeight.SemiBold)
             }
             Button(
                 onClick = onRunClient,
-                modifier = Modifier.weight(1f).height(52.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(50.dp),
                 shape = CircleShape,
-                enabled = p2pState is P2pState.Connected || p2pState is P2pState.GroupReady || p2pState is P2pState.Idle,
             ) {
-                Text("Run Test")
+                Text("Run Test", fontWeight = FontWeight.SemiBold)
             }
         }
 
         OutlinedButton(
             onClick = onRunSweep,
-            modifier = Modifier.fillMaxWidth().height(48.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp),
             shape = CircleShape,
         ) {
             Text("Compare 1, 2 & 4 Streams")
@@ -1008,37 +1138,44 @@ private fun SpeedTestScreen(
 
         if (sweepResults.isNotEmpty()) {
             val peak = sweepResults.maxOf { it.mbPerSec }.coerceAtLeast(1.0)
-            AppleCard {
-                Text("Stream Tuning Comparison", style = MaterialTheme.typography.titleMedium)
-                Spacer(modifier = Modifier.height(10.dp))
-                sweepResults.forEach { res ->
-                    Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                "${res.streams} ${if (res.streams == 1) "stream" else "streams"} (${res.chunkSizeMb} MB)",
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                            Text(
-                                String.format(Locale.US, "%.1f MB/s", res.mbPerSec),
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold,
+            InsetGroupedSection(header = "Tuning Results") {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    sweepResults.forEach { res ->
+                        Column {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    "${res.streams} ${if (res.streams == 1) "stream" else "streams"} (${res.chunkSizeMb} MB)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                                Text(
+                                    String.format(Locale.US, "%.1f MB/s", res.mbPerSec),
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontFeatureSettings = "tnum"
+                                    ),
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            LinearProgressIndicator(
+                                progress = { (res.mbPerSec / peak).toFloat().coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(CircleShape),
                             )
                         }
-                        Spacer(modifier = Modifier.height(4.dp))
-                        LinearProgressIndicator(
-                            progress = { (res.mbPerSec / peak).toFloat().coerceIn(0f, 1f) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp)
-                                .clip(CircleShape),
-                        )
                     }
                 }
             }
         }
+
+        Spacer(modifier = Modifier.height(92.dp))
     }
 }
 
@@ -1049,198 +1186,71 @@ private fun EngineScreen(streams: Int, chunkSizeMb: Int, encrypted: Boolean) {
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
-        AppleCard {
-            Text("Rust Transfer Engine", style = MaterialTheme.typography.titleMedium)
-            Spacer(modifier = Modifier.height(10.dp))
-            InfoRow("Runtime", "tokio + socket2 (arm64-v8a)")
-            InfoRow("Cipher", if (encrypted) "AES-256-GCM (HKDF-SHA256)" else "Disabled (benchmark)")
-            InfoRow("Integrity", "BLAKE3 streaming verify")
-            InfoRow("Boundary", "Android detachFd() zero-copy")
-            InfoRow("Tuning", "$streams streams, ${chunkSizeMb} MB chunks")
-            InfoRow("Small Files", "Packed under 256 KiB")
-            InfoRow("Resume", "Persistent chunk index store")
-        }
-
-        AppleCard {
-            Text("Phases", style = MaterialTheme.typography.titleMedium)
-            Spacer(modifier = Modifier.height(10.dp))
-            InfoRow("Phase 1", "Wi-Fi Direct QR + speed test")
-            InfoRow("Phase 2", "Multi-file + foreground service")
-            InfoRow("Phase 3", "AES-256-GCM + BLAKE3 + resume")
-            InfoRow("Phase 4", "Tuning, one-to-many, folder sync")
-        }
-    }
-}
-
-@Composable
-private fun HeroActionCard(
-    title: String,
-    subtitle: String,
-    icon: ImageVector,
-    accent: Color,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        modifier = modifier
-            .clip(RoundedCornerShape(24.dp))
-            .clickable(onClick = onClick),
-        color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(24.dp),
-        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
-    ) {
-        Column(modifier = Modifier.padding(18.dp)) {
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(CircleShape)
-                    .background(accent.copy(alpha = 0.14f)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(22.dp))
-            }
-            Spacer(modifier = Modifier.height(16.dp))
-            Text(title, style = MaterialTheme.typography.titleLarge)
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                subtitle,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+        InsetGroupedSection(header = "Rust Transfer Engine") {
+            GroupedInfoRow(
+                icon = Icons.Rounded.Memory,
+                iconTint = MaterialTheme.colorScheme.primary,
+                label = "Runtime",
+                value = "tokio + socket2",
+            )
+            GroupedInfoRow(
+                icon = Icons.Rounded.Security,
+                iconTint = ZincGreen,
+                label = "Cipher",
+                value = if (encrypted) "AES-256-GCM" else "Disabled",
+            )
+            GroupedInfoRow(
+                icon = Icons.Rounded.VerifiedUser,
+                iconTint = ZincIndigo,
+                label = "Verification",
+                value = "BLAKE3",
+            )
+            GroupedInfoRow(
+                icon = Icons.Rounded.Bolt,
+                iconTint = ZincAmber,
+                label = "Boundary",
+                value = "detachFd() zero-copy",
+            )
+            GroupedInfoRow(
+                icon = Icons.Rounded.Storage,
+                iconTint = MaterialTheme.colorScheme.primary,
+                label = "Active Tuning",
+                value = "$streams streams, ${chunkSizeMb} MB",
+                showDivider = false,
             )
         }
-    }
-}
 
-@Composable
-private fun AppleCard(content: @Composable () -> Unit) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(24.dp),
-        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
-    ) {
-        Column(modifier = Modifier.padding(18.dp)) {
-            content()
+        InsetGroupedSection(header = "Capabilities") {
+            GroupedInfoRow(
+                icon = Icons.Rounded.Wifi,
+                iconTint = ZincGreen,
+                label = "Pairing",
+                value = "5 GHz Wi-Fi Direct QR",
+            )
+            GroupedInfoRow(
+                icon = Icons.Rounded.FolderCopy,
+                iconTint = ZincIndigo,
+                label = "Small Files",
+                value = "Packed under 256 KiB",
+            )
+            GroupedInfoRow(
+                icon = Icons.Rounded.Sync,
+                iconTint = MaterialTheme.colorScheme.primary,
+                label = "Resume",
+                value = "Chunk index store",
+                showDivider = false,
+            )
         }
+
+        Spacer(modifier = Modifier.height(92.dp))
     }
 }
 
-@Composable
-private fun SegmentedRow(
-    options: List<Int>,
-    selected: Int,
-    label: (Int) -> String,
-    onSelect: (Int) -> Unit,
-) {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        shape = CircleShape,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Row(modifier = Modifier.padding(4.dp)) {
-            options.forEach { option ->
-                val isSelected = option == selected
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(CircleShape)
-                        .background(if (isSelected) MaterialTheme.colorScheme.surface else Color.Transparent)
-                        .clickable { onSelect(option) }
-                        .padding(vertical = 10.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = label(option),
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (isSelected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun InfoRow(label: String, value: String) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 5.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
-        Text(
-            label,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Text(
-            value,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.Medium,
-        )
-    }
-}
-
-@Composable
-private fun FloatingPillNav(
-    currentTab: ZincTab,
-    onSelect: (ZincTab) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
-        shape = CircleShape,
-        shadowElevation = 10.dp,
-        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-        ) {
-            ZincTab.entries.forEach { tab ->
-                val selected = tab == currentTab
-                Row(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(
-                            if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
-                        )
-                        .clickable { onSelect(tab) }
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        tab.icon,
-                        contentDescription = tab.label,
-                        tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    if (selected) {
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            tab.label,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-private fun formatBytes(bytes: Long): String {
-    return when {
-        bytes >= 1_000_000_000L -> String.format(Locale.US, "%.2f GB", bytes / 1_000_000_000.0)
-        bytes >= 1_000_000L -> String.format(Locale.US, "%.1f MB", bytes / 1_000_000.0)
-        bytes >= 1_000L -> String.format(Locale.US, "%.1f KB", bytes / 1_000.0)
-        else -> "$bytes B"
-    }
+private fun formatBytes(bytes: Long): String = when {
+    bytes >= 1_000_000_000L -> String.format(Locale.US, "%.2f GB", bytes / 1_000_000_000.0)
+    bytes >= 1_000_000L -> String.format(Locale.US, "%.1f MB", bytes / 1_000_000.0)
+    bytes >= 1_000L -> String.format(Locale.US, "%.1f KB", bytes / 1_000.0)
+    else -> "$bytes B"
 }
