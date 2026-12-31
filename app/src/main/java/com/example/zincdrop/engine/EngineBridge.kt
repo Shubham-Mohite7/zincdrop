@@ -25,6 +25,7 @@ import kotlinx.coroutines.withContext
 import uniffi.zincdrop_core.AcceptedFileFd
 import uniffi.zincdrop_core.IncomingFileOffer
 import uniffi.zincdrop_core.OutgoingFileFd
+import uniffi.zincdrop_core.PinInputProvider
 import uniffi.zincdrop_core.ReceiveConsentProvider
 import uniffi.zincdrop_core.ReceiveSession
 import uniffi.zincdrop_core.TransferListener
@@ -57,7 +58,7 @@ data class PendingOffer(
 
 /**
  * Connects Kotlin UI, SAF file descriptors (`detachFd`), MediaStore storage,
- * and history persistence to the Rust transfer engine.
+ * optional PIN challenges, and history persistence to the Rust transfer engine.
  * File bytes never cross the Kotlin/Rust boundary.
  */
 class EngineBridge(
@@ -69,6 +70,9 @@ class EngineBridge(
 
     private val _pendingOffer = MutableStateFlow<PendingOffer?>(null)
     val pendingOffer: StateFlow<PendingOffer?> = _pendingOffer.asStateFlow()
+
+    private val _pendingPinRequest = MutableStateFlow<CompletableDeferred<String?>?>(null)
+    val pendingPinRequest: StateFlow<CompletableDeferred<String?>?> = _pendingPinRequest.asStateFlow()
 
     private val cancelledFlag = AtomicBoolean(false)
 
@@ -116,6 +120,10 @@ class EngineBridge(
         }
     }
 
+    /**
+     * Sends [files] over Wi-Fi Direct. When [sessionKey] is empty (nearby discovery without QR),
+     * Rust automatically runs an X25519 ephemeral key exchange and prompts for PIN if required.
+     */
     suspend fun sendFiles(
         peerAddr: String,
         port: Int,
@@ -128,6 +136,15 @@ class EngineBridge(
     ): Result<TransferSummary> = withContext(Dispatchers.IO) {
         cancelledFlag.set(false)
         TransferForegroundService.update(context, "Sending ${files.size} file(s)", "Connecting...")
+        val pinProvider = object : PinInputProvider {
+            override fun requestPin(): String? {
+                val deferred = CompletableDeferred<String?>()
+                _pendingPinRequest.value = deferred
+                val pin = runBlocking { deferred.await() }
+                _pendingPinRequest.value = null
+                return pin
+            }
+        }
         try {
             val summary = coroutineScope {
                 activeJob = coroutineContext[Job]
@@ -163,6 +180,7 @@ class EngineBridge(
                     streams = streams.toUByte(),
                     chunkSizeBytes = (chunkSizeMb * 1024 * 1024).toUInt(),
                     stateDir = stateDir,
+                    pinProvider = pinProvider,
                     listener = makeListener("Sending Files", isHosting = false),
                 )
             }
@@ -197,6 +215,7 @@ class EngineBridge(
             )
             Result.success(summary)
         } catch (t: Throwable) {
+            _pendingPinRequest.value = null
             val wasCancelled = isCancellation(t)
             _progress.value = EngineProgress(
                 active = false,
@@ -205,6 +224,7 @@ class EngineBridge(
             )
             Result.failure(t)
         } finally {
+            _pendingPinRequest.value = null
             activeJob = null
             TransferForegroundService.stop(context)
         }
@@ -212,7 +232,7 @@ class EngineBridge(
 
     /**
      * Keeps a single TCP listener bound on [port] and stays in a continuous accept loop
-     * so the receiver remains online across unlimited back-to-back transfers until stopped.
+     * accepting both QR senders and nearby X25519 peers across unlimited back-to-back transfers.
      */
     suspend fun hostReceivingSession(
         port: Int,
@@ -288,6 +308,7 @@ class EngineBridge(
                             streams = streams.toUByte(),
                             chunkSizeBytes = (chunkSizeMb * 1024 * 1024).toUInt(),
                             stateDir = stateDir,
+                            requiredPin = historyStore.activePinOrNull(),
                             consent = consent,
                             listener = makeListener("Receiving Files", isHosting = true),
                         )
@@ -365,9 +386,18 @@ class EngineBridge(
                             TransferForegroundService.update(context, "Ready to Receive", "Waiting for sender...")
                             continue
                         }
+                        if (t is ZincException.InvalidPin) {
+                            batchDir?.deleteRecursively()
+                            _progress.value = EngineProgress(
+                                active = false,
+                                isHosting = true,
+                                status = "Blocked attempt (wrong PIN) · Ready for next",
+                                lastSavedItem = _progress.value.lastSavedItem,
+                            )
+                            TransferForegroundService.update(context, "Ready to Receive", "Waiting for sender...")
+                            continue
+                        }
 
-                        // Leave staged chunks intact on network interruption so resume can reuse them;
-                        // surface a clear error and automatically keep listening for retry!
                         _progress.value = EngineProgress(
                             active = false,
                             isHosting = true,
@@ -448,7 +478,6 @@ class EngineBridge(
             }
         }
 
-        // Safe fallback if MediaStore rejects an unusual filename or legacy API < 29 is used.
         val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
         val destDir = File(baseDir, if (subDir.isEmpty()) "ZincDrop" else "ZincDrop/$subDir").apply {
             mkdirs()
@@ -476,6 +505,8 @@ class EngineBridge(
     private fun formatFriendlyError(t: Throwable): String {
         val raw = t.message.orEmpty()
         return when {
+            t is ZincException.InvalidPin || raw.contains("pin", ignoreCase = true) ->
+                "Incorrect security PIN. Check the PIN on the receiver and retry."
             t is ZincException.Rejected || raw.contains("reject", ignoreCase = true) ->
                 "Receiver declined the transfer."
             t is ZincException.InsufficientSpace ->
@@ -488,7 +519,7 @@ class EngineBridge(
                 "Receiver is not listening yet. Tap Receive on the other phone first."
             raw.contains("unreachable", ignoreCase = true) ||
                 raw.contains("no route", ignoreCase = true) ->
-                "Direct Wi-Fi link unavailable. Re-scan the receiver's QR code."
+                "Direct Wi-Fi link unavailable. Reconnect to the receiver and retry."
             raw.contains("eof", ignoreCase = true) ||
                 raw.contains("reset", ignoreCase = true) ||
                 raw.contains("broken pipe", ignoreCase = true) ->
@@ -500,6 +531,10 @@ class EngineBridge(
 
     fun respondToOffer(accept: Boolean) {
         _pendingOffer.value?.decision?.complete(accept)
+    }
+
+    fun submitPin(pin: String?) {
+        _pendingPinRequest.value?.complete(pin?.trim()?.takeIf { it.isNotEmpty() })
     }
 
     suspend fun syncFolder(
@@ -536,6 +571,8 @@ class EngineBridge(
     fun cancel() {
         cancelledFlag.set(true)
         cancelActiveTransfer()
+        _pendingPinRequest.value?.complete(null)
+        _pendingPinRequest.value = null
         _pendingOffer.value?.decision?.complete(false)
         _pendingOffer.value = null
         runCatching { activeSession?.close() }

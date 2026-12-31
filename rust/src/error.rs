@@ -9,6 +9,7 @@ pub enum ZincError {
     Io { reason: String },
     Protocol { reason: String },
     HashMismatch { file_name: String },
+    InvalidPin,
     Rejected,
     Cancelled,
 }
@@ -31,6 +32,7 @@ impl fmt::Display for ZincError {
             ZincError::Io { reason } => write!(f, "io error: {reason}"),
             ZincError::Protocol { reason } => write!(f, "protocol error: {reason}"),
             ZincError::HashMismatch { file_name } => write!(f, "blake3 mismatch for {file_name}"),
+            ZincError::InvalidPin => write!(f, "incorrect security pin"),
             ZincError::Rejected => write!(f, "transfer rejected by receiver"),
             ZincError::Cancelled => write!(f, "transfer cancelled"),
         }

@@ -63,6 +63,61 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.zincdrop.ui.theme.ZincPalette
 import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.sin
+import kotlin.random.Random
+
+/**
+ * Minimal ambient white-dot starfield on pure OLED black, matching SplashActivity
+ * without cluttering or reducing text/card readability.
+ */
+@Composable
+fun MinimalStarfieldBackground(modifier: Modifier = Modifier) {
+    data class StarSpec(
+        val x: Float,
+        val y: Float,
+        val radiusDp: Float,
+        val baseAlpha: Float,
+        val twinklePhase: Float,
+        val twinkleWeight: Float,
+    )
+
+    val stars = remember {
+        val rng = Random(71776L)
+        List(72) { idx ->
+            StarSpec(
+                x = rng.nextFloat(),
+                y = rng.nextFloat(),
+                radiusDp = 0.55f + rng.nextFloat() * 0.95f,
+                baseAlpha = 0.14f + rng.nextFloat() * 0.44f,
+                twinklePhase = rng.nextFloat() * (2f * PI.toFloat()),
+                twinkleWeight = if (idx % 3 == 0) 0.22f else 0.06f,
+            )
+        }
+    }
+
+    val transition = rememberInfiniteTransition(label = "ambientStars")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = (2f * PI).toFloat(),
+        animationSpec = infiniteRepeatable(tween(7000, easing = LinearEasing), RepeatMode.Restart),
+        label = "starPhase",
+    )
+
+    Canvas(modifier = modifier.fillMaxSize().background(ZincPalette.Canvas)) {
+        val w = size.width
+        val h = size.height
+        stars.forEach { star ->
+            val twinkle = sin((phase + star.twinklePhase).toDouble()).toFloat() * star.twinkleWeight
+            val alpha = (star.baseAlpha + twinkle).coerceIn(0.06f, 0.72f)
+            drawCircle(
+                color = Color.White.copy(alpha = alpha),
+                radius = star.radiusDp.dp.toPx(),
+                center = Offset(star.x * w, star.y * h),
+            )
+        }
+    }
+}
 
 @Composable
 fun MonochromeCard(
@@ -535,7 +590,7 @@ fun <T> AppleTabBar(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(ZincPalette.Canvas)
+            .background(ZincPalette.Canvas.copy(alpha = 0.90f))
             .navigationBarsPadding(),
     ) {
         HorizontalDivider(thickness = 0.5.dp, color = ZincPalette.Hairline)

@@ -8,10 +8,14 @@ import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.wifi.WifiManager
+import android.net.wifi.WpsInfo
 import android.net.wifi.p2p.WifiP2pConfig
+import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
+import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceInfo
+import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceRequest
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -21,6 +25,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.net.Inet4Address
 import java.net.NetworkInterface
+
+data class NearbyPeer(
+    val deviceAddress: String,
+    val deviceName: String,
+    val pinRequired: Boolean,
+    val isZincDropService: Boolean,
+)
 
 sealed interface P2pState {
     data object Idle : P2pState
@@ -40,9 +51,9 @@ sealed interface P2pState {
 }
 
 /**
- * Manages Wi-Fi Direct group creation (5 GHz -> Auto -> OS-managed fallback),
- * clean pre-connect reset, DHCP IP readiness checks, ConnectivityManager binding,
- * and OS P2P interface discovery so cellular/regular Wi-Fi never hijack 192.168.49.x.
+ * Manages Wi-Fi Direct group creation, DNS-SD local service broadcasting (`_zincdrop._tcp`)
+ * for QR-less nearby device discovery, clean pre-connect reset, DHCP IP readiness checks,
+ * and OS P2P interface binding so cellular/home Wi-Fi never hijack 192.168.49.x.
  */
 class WifiDirectController(context: Context) {
     private val appContext = context.applicationContext
@@ -59,8 +70,18 @@ class WifiDirectController(context: Context) {
     private val _state = MutableStateFlow<P2pState>(P2pState.Idle)
     val state: StateFlow<P2pState> = _state.asStateFlow()
 
+    private val _nearbyPeers = MutableStateFlow<List<NearbyPeer>>(emptyList())
+    val nearbyPeers: StateFlow<List<NearbyPeer>> = _nearbyPeers.asStateFlow()
+
+    private val _isDiscovering = MutableStateFlow(false)
+    val isDiscovering: StateFlow<Boolean> = _isDiscovering.asStateFlow()
+
     private var activePayload: PairingPayload? = null
     private var activeBandLabel: String = "5 GHz"
+    private var activePeerLabel: String = "Wi-Fi Direct"
+    private var advertisingDeviceName: String = "Android Phone"
+    private var advertisingPinRequired: Boolean = false
+    private var serviceRegistered: Boolean = false
     private var isReceiverRole: Boolean = false
     private var groupConfirmedOnce: Boolean = false
     private var receiverRegistered: Boolean = false
@@ -74,7 +95,7 @@ class WifiDirectController(context: Context) {
             val pollingGroup = current is P2pState.CreatingGroup
             if (!pollingClient && !pollingGroup) return
 
-            val limit = if (pollingClient) 45 else 24
+            val limit = if (pollingClient) 50 else 24
             if (pollAttempts < limit) {
                 pollAttempts++
                 if (isReceiverRole) {
@@ -97,6 +118,7 @@ class WifiDirectController(context: Context) {
     }
 
     private val p2pReceiver = object : BroadcastReceiver() {
+        @SuppressLint("MissingPermission")
         override fun onReceive(ctx: Context?, intent: Intent?) {
             when (intent?.action) {
                 WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
@@ -113,13 +135,40 @@ class WifiDirectController(context: Context) {
                     }
                 }
 
+                WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> {
+                    if (_isDiscovering.value) {
+                        val mgr = manager ?: return
+                        val ch = channel ?: return
+                        mgr.requestPeers(ch) { peers ->
+                            val directCandidates = peers.deviceList.filter { dev ->
+                                dev.deviceName.startsWith("DIRECT-ZD-", ignoreCase = true) ||
+                                    dev.deviceName.contains("ZincDrop", ignoreCase = true)
+                            }
+                            if (directCandidates.isNotEmpty()) {
+                                val current = _nearbyPeers.value.associateBy { it.deviceAddress }.toMutableMap()
+                                for (dev in directCandidates) {
+                                    if (!current.containsKey(dev.deviceAddress)) {
+                                        current[dev.deviceAddress] = NearbyPeer(
+                                            deviceAddress = dev.deviceAddress,
+                                            deviceName = dev.deviceName.ifBlank { "ZincDrop Receiver" },
+                                            pinRequired = false,
+                                            isZincDropService = false,
+                                        )
+                                    }
+                                }
+                                _nearbyPeers.value = current.values.toList()
+                            }
+                        }
+                    }
+                }
+
                 WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
-                    val payload = activePayload ?: return
-                    if (isReceiverRole) {
+                    val payload = activePayload
+                    if (isReceiverRole && payload != null) {
                         val mgr = manager ?: return
                         val ch = channel ?: return
                         requestGroupAndConnection(mgr, ch, payload, activeBandLabel)
-                    } else {
+                    } else if (!isReceiverRole && _state.value !is P2pState.Idle) {
                         requestConnectionInfo(payload, activeBandLabel)
                     }
                 }
@@ -135,6 +184,7 @@ class WifiDirectController(context: Context) {
         if (receiverRegistered) return
         val filter = IntentFilter().apply {
             addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
             addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
         }
         runCatching {
@@ -151,6 +201,7 @@ class WifiDirectController(context: Context) {
     fun close() {
         sessionToken++
         stopPolling()
+        stopNearbyDiscovery()
         unbindProcessNetwork()
         if (receiverRegistered) {
             runCatching { appContext.unregisterReceiver(p2pReceiver) }
@@ -166,8 +217,7 @@ class WifiDirectController(context: Context) {
     private fun isWifiEnabled(): Boolean = wifiManager?.isWifiEnabled != false
 
     /**
-     * Inspects OS network interfaces for an active Wi-Fi Direct interface (`p2p*` or `192.168.49.*`)
-     * returning `(interfaceName, ipv4Address)` or null if DHCP/addressing is not up yet.
+     * Inspects OS network interfaces for an active Wi-Fi Direct interface (`p2p*` or `192.168.49.*`).
      */
     fun findLocalP2pInterface(): Pair<String, String>? {
         return runCatching {
@@ -220,7 +270,11 @@ class WifiDirectController(context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    fun createReceiverGroup(payload: PairingPayload) {
+    fun createReceiverGroup(
+        payload: PairingPayload,
+        deviceName: String,
+        pinRequired: Boolean,
+    ) {
         val mgr = manager
         val ch = channel
         if (mgr == null || ch == null) {
@@ -234,11 +288,16 @@ class WifiDirectController(context: Context) {
 
         val token = ++sessionToken
         stopPolling()
+        stopNearbyDiscovery()
         isReceiverRole = true
         groupConfirmedOnce = false
+        serviceRegistered = false
+        advertisingDeviceName = deviceName.trim().ifBlank { Build.MODEL.orEmpty().ifBlank { "Android" } }.take(24)
+        advertisingPinRequired = pinRequired
         activePayload = payload
         _state.value = P2pState.CreatingGroup("5 GHz")
 
+        mgr.clearLocalServices(ch, null)
         mgr.cancelConnect(ch, null)
         mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
@@ -257,6 +316,130 @@ class WifiDirectController(context: Context) {
                 }, 200L)
             }
         })
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun registerLocalService(mgr: WifiP2pManager, ch: WifiP2pManager.Channel) {
+        if (serviceRegistered) return
+        serviceRegistered = true
+        val txt = mapOf(
+            "n" to advertisingDeviceName,
+            "p" to if (advertisingPinRequired) "1" else "0",
+            "v" to PairingPayload.PROTOCOL_VERSION.toString(),
+        )
+        val serviceInfo = WifiP2pDnsSdServiceInfo.newInstance("ZincDrop", SERVICE_TYPE, txt)
+        mgr.clearLocalServices(ch, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                mgr.addLocalService(ch, serviceInfo, null)
+            }
+
+            override fun onFailure(reason: Int) {
+                mgr.addLocalService(ch, serviceInfo, null)
+            }
+        })
+    }
+
+    @SuppressLint("MissingPermission")
+    fun updateAdvertisingMetadata(deviceName: String, pinRequired: Boolean) {
+        advertisingDeviceName = deviceName.trim().ifBlank { "Android" }.take(24)
+        advertisingPinRequired = pinRequired
+        if (isReceiverRole && _state.value is P2pState.GroupReady) {
+            val mgr = manager ?: return
+            val ch = channel ?: return
+            serviceRegistered = false
+            registerLocalService(mgr, ch)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun startNearbyDiscovery() {
+        val mgr = manager ?: return
+        val ch = channel ?: return
+        if (!isWifiEnabled()) {
+            _state.value = P2pState.Error("Turn on Wi-Fi to search nearby devices.")
+            return
+        }
+
+        _nearbyPeers.value = emptyList()
+        _isDiscovering.value = true
+
+        val txtListener = WifiP2pManager.DnsSdTxtRecordListener { fullDomain, txtRecord, srcDevice ->
+            if (fullDomain.contains("_zincdrop", ignoreCase = true) || txtRecord.containsKey("n")) {
+                val peerName = txtRecord["n"]?.takeIf { it.isNotBlank() }
+                    ?: srcDevice.deviceName.ifBlank { "ZincDrop Receiver" }
+                val pinReq = txtRecord["p"] == "1"
+                upsertNearbyPeer(
+                    NearbyPeer(
+                        deviceAddress = srcDevice.deviceAddress,
+                        deviceName = peerName,
+                        pinRequired = pinReq,
+                        isZincDropService = true,
+                    )
+                )
+            }
+        }
+
+        val servListener = WifiP2pManager.DnsSdServiceResponseListener { _, regType, srcDevice ->
+            if (regType.contains("_zincdrop", ignoreCase = true)) {
+                val existing = _nearbyPeers.value.firstOrNull { it.deviceAddress == srcDevice.deviceAddress }
+                upsertNearbyPeer(
+                    NearbyPeer(
+                        deviceAddress = srcDevice.deviceAddress,
+                        deviceName = existing?.deviceName ?: srcDevice.deviceName.ifBlank { "ZincDrop Receiver" },
+                        pinRequired = existing?.pinRequired ?: false,
+                        isZincDropService = true,
+                    )
+                )
+            }
+        }
+
+        mgr.setDnsSdResponseListeners(ch, servListener, txtListener)
+        mgr.clearServiceRequests(ch, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() = startServiceQueries(mgr, ch)
+            override fun onFailure(reason: Int) = startServiceQueries(mgr, ch)
+        })
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startServiceQueries(mgr: WifiP2pManager, ch: WifiP2pManager.Channel) {
+        val req = WifiP2pDnsSdServiceRequest.newInstance()
+        mgr.addServiceRequest(ch, req, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                mgr.discoverServices(ch, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        mgr.discoverPeers(ch, null)
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        mgr.discoverPeers(ch, null)
+                    }
+                })
+            }
+
+            override fun onFailure(reason: Int) {
+                mgr.discoverPeers(ch, null)
+            }
+        })
+    }
+
+    private fun upsertNearbyPeer(peer: NearbyPeer) {
+        val list = _nearbyPeers.value.toMutableList()
+        val idx = list.indexOfFirst { it.deviceAddress == peer.deviceAddress }
+        if (idx >= 0) {
+            list[idx] = peer
+        } else {
+            list.add(peer)
+        }
+        _nearbyPeers.value = list.sortedByDescending { it.isZincDropService }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun stopNearbyDiscovery() {
+        _isDiscovering.value = false
+        val mgr = manager ?: return
+        val ch = channel ?: return
+        mgr.clearServiceRequests(ch, null)
+        mgr.stopPeerDiscovery(ch, null)
     }
 
     @SuppressLint("MissingPermission")
@@ -293,6 +476,7 @@ class WifiDirectController(context: Context) {
         mgr.createGroup(ch, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 if (token != sessionToken) return
+                registerLocalService(mgr, ch)
                 pollAttempts = 0
                 mainHandler.postDelayed(connectPollRunnable, 350L)
                 requestGroupAndConnection(mgr, ch, payload, bandLabel)
@@ -376,19 +560,29 @@ class WifiDirectController(context: Context) {
 
         val token = ++sessionToken
         stopPolling()
+        stopNearbyDiscovery()
         isReceiverRole = false
         groupConfirmedOnce = false
         activePayload = payload
+        activePeerLabel = payload.networkName
         activeBandLabel = "Direct"
         _state.value = P2pState.Connecting(payload.networkName)
 
-        // Reset any lingering P2P group/attempt so connect() never attaches to a stale session.
         mgr.cancelConnect(ch, null)
         mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 mainHandler.postDelayed({
                     if (token == sessionToken) {
-                        attemptConnect(mgr, ch, payload, busyRetries = 0, token = token)
+                        val cfg = try {
+                            WifiP2pConfig.Builder()
+                                .setNetworkName(payload.networkName)
+                                .setPassphrase(payload.passphrase)
+                                .build()
+                        } catch (e: Exception) {
+                            _state.value = P2pState.Error("Invalid QR pairing details: ${e.message}")
+                            return@postDelayed
+                        }
+                        attemptConnect(mgr, ch, cfg, payload.networkName, busyRetries = 0, token = token)
                     }
                 }, 350L)
             }
@@ -396,7 +590,73 @@ class WifiDirectController(context: Context) {
             override fun onFailure(reason: Int) {
                 mainHandler.postDelayed({
                     if (token == sessionToken) {
-                        attemptConnect(mgr, ch, payload, busyRetries = 0, token = token)
+                        val cfg = try {
+                            WifiP2pConfig.Builder()
+                                .setNetworkName(payload.networkName)
+                                .setPassphrase(payload.passphrase)
+                                .build()
+                        } catch (e: Exception) {
+                            _state.value = P2pState.Error("Invalid QR pairing details: ${e.message}")
+                            return@postDelayed
+                        }
+                        attemptConnect(mgr, ch, cfg, payload.networkName, busyRetries = 0, token = token)
+                    }
+                }, 200L)
+            }
+        })
+    }
+
+    /**
+     * Connects to a discovered nearby receiver using Wi-Fi Direct Push-Button (no QR code needed).
+     * Encryption uses X25519 ephemeral ECDH + optional PIN inside the Rust engine.
+     */
+    @SuppressLint("MissingPermission")
+    fun connectToNearbyPeer(peer: NearbyPeer) {
+        val mgr = manager
+        val ch = channel
+        if (mgr == null || ch == null) {
+            _state.value = P2pState.Error("Wi-Fi Direct is not supported on this device.")
+            return
+        }
+        if (!isWifiEnabled()) {
+            _state.value = P2pState.Error("Turn on Wi-Fi to connect.")
+            return
+        }
+
+        val token = ++sessionToken
+        stopPolling()
+        stopNearbyDiscovery()
+        isReceiverRole = false
+        groupConfirmedOnce = false
+        activePayload = null
+        activePeerLabel = peer.deviceName
+        activeBandLabel = "Nearby"
+        _state.value = P2pState.Connecting(peer.deviceName)
+
+        mgr.cancelConnect(ch, null)
+        mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() {
+                mainHandler.postDelayed({
+                    if (token == sessionToken) {
+                        val cfg = WifiP2pConfig().apply {
+                            deviceAddress = peer.deviceAddress
+                            wps.setup = WpsInfo.PBC
+                            groupOwnerIntent = 0
+                        }
+                        attemptConnect(mgr, ch, cfg, peer.deviceName, busyRetries = 0, token = token)
+                    }
+                }, 350L)
+            }
+
+            override fun onFailure(reason: Int) {
+                mainHandler.postDelayed({
+                    if (token == sessionToken) {
+                        val cfg = WifiP2pConfig().apply {
+                            deviceAddress = peer.deviceAddress
+                            wps.setup = WpsInfo.PBC
+                            groupOwnerIntent = 0
+                        }
+                        attemptConnect(mgr, ch, cfg, peer.deviceName, busyRetries = 0, token = token)
                     }
                 }, 200L)
             }
@@ -407,37 +667,28 @@ class WifiDirectController(context: Context) {
     private fun attemptConnect(
         mgr: WifiP2pManager,
         ch: WifiP2pManager.Channel,
-        payload: PairingPayload,
+        config: WifiP2pConfig,
+        label: String,
         busyRetries: Int,
         token: Int,
     ) {
         if (token != sessionToken) return
-        val config = try {
-            WifiP2pConfig.Builder()
-                .setNetworkName(payload.networkName)
-                .setPassphrase(payload.passphrase)
-                .build()
-        } catch (e: Exception) {
-            _state.value = P2pState.Error("Invalid QR pairing details: ${e.message}")
-            return
-        }
-
         mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
                 if (token != sessionToken) return
                 pollAttempts = 0
                 mainHandler.postDelayed(connectPollRunnable, 400L)
-                requestConnectionInfo(payload, "Direct")
+                requestConnectionInfo(activePayload, activeBandLabel)
             }
 
             override fun onFailure(reason: Int) {
                 if (token != sessionToken) return
                 if (reason == WifiP2pManager.BUSY && busyRetries < 3) {
                     mainHandler.postDelayed({
-                        attemptConnect(mgr, ch, payload, busyRetries + 1, token)
+                        attemptConnect(mgr, ch, config, label, busyRetries + 1, token)
                     }, 600L)
                 } else {
-                    _state.value = P2pState.Error(describeP2pFailure("Failed to join ${payload.networkName}", reason))
+                    _state.value = P2pState.Error(describeP2pFailure("Failed to join $label", reason))
                 }
             }
         })
@@ -460,6 +711,7 @@ class WifiDirectController(context: Context) {
                     groupConfirmedOnce = true
                     stopPolling()
                     bindP2pProcessNetwork()
+                    registerLocalService(mgr, ch)
                     _state.value = P2pState.GroupReady(
                         payload = payload,
                         bandLabel = bandLabel,
@@ -478,12 +730,12 @@ class WifiDirectController(context: Context) {
                     _state.value = P2pState.Connected(
                         groupOwnerIp = ownerIp,
                         isGroupOwner = info.isGroupOwner,
-                        networkName = payload?.networkName ?: "Wi-Fi Direct",
+                        networkName = payload?.networkName ?: activePeerLabel,
                     )
                 } else if (groupConfirmedOnce && !formed) {
                     stopPolling()
                     unbindProcessNetwork()
-                    _state.value = P2pState.Error("Peer disconnected. Scan QR to reconnect.")
+                    _state.value = P2pState.Error("Peer disconnected. Pair again to reconnect.")
                 }
             }
         }
@@ -493,8 +745,10 @@ class WifiDirectController(context: Context) {
     fun disconnect() {
         sessionToken++
         stopPolling()
+        stopNearbyDiscovery()
         unbindProcessNetwork()
         activePayload = null
+        serviceRegistered = false
         isReceiverRole = false
         groupConfirmedOnce = false
         val mgr = manager
@@ -503,6 +757,7 @@ class WifiDirectController(context: Context) {
             _state.value = P2pState.Idle
             return
         }
+        mgr.clearLocalServices(ch, null)
         mgr.cancelConnect(ch, null)
         mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
@@ -519,5 +774,9 @@ class WifiDirectController(context: Context) {
         WifiP2pManager.P2P_UNSUPPORTED -> "$prefix: Wi-Fi Direct unsupported on this device."
         WifiP2pManager.BUSY -> "$prefix: Wi-Fi radio is busy. Wait a second and retry."
         else -> "$prefix (code $reason). Ensure Wi-Fi and Nearby Devices are enabled."
+    }
+
+    companion object {
+        const val SERVICE_TYPE = "_zincdrop._tcp"
     }
 }

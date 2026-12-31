@@ -1,5 +1,7 @@
 use crate::error::ZincError;
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+use aws_lc_rs::agreement::{agree_ephemeral, EphemeralPrivateKey, UnparsedPublicKey, X25519};
+use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::hkdf::{KeyType, Salt, HKDF_SHA256};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
@@ -29,6 +31,104 @@ pub fn generate_session_key() -> Result<Vec<u8>, ZincError> {
         reason: "failed to generate random session key".into(),
     })?;
     Ok(key)
+}
+
+/// Generates a 16-byte cryptographic challenge for PIN verification.
+pub fn random_challenge() -> Result<[u8; 16], ZincError> {
+    let rng = SystemRandom::new();
+    let mut out = [0u8; 16];
+    rng.fill(&mut out).map_err(|_| ZincError::Crypto {
+        reason: "failed to generate random challenge".into(),
+    })?;
+    Ok(out)
+}
+
+/// Computes a challenge-bound PIN proof without transmitting the raw PIN.
+pub fn compute_pin_proof(session_key: &[u8], challenge: &[u8; 16], pin: &str) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"zincdrop-pin-v1");
+    hasher.update(session_key);
+    hasher.update(challenge);
+    hasher.update(pin.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+/// Constant-time verification of a peer's PIN challenge response.
+pub fn verify_pin_proof(
+    session_key: &[u8],
+    challenge: &[u8; 16],
+    expected_pin: &str,
+    candidate_proof: &[u8],
+) -> bool {
+    let expected = compute_pin_proof(session_key, challenge, expected_pin);
+    verify_slices_are_equal(&expected, candidate_proof).is_ok()
+}
+
+/// Ephemeral X25519 keypair used when pairing nearby devices without scanning a QR code.
+pub struct EphemeralKeyPair {
+    private_key: EphemeralPrivateKey,
+    public_bytes: [u8; 32],
+}
+
+impl EphemeralKeyPair {
+    pub fn generate() -> Result<Self, ZincError> {
+        let rng = SystemRandom::new();
+        let private_key =
+            EphemeralPrivateKey::generate(&X25519, &rng).map_err(|_| ZincError::Crypto {
+                reason: "failed to generate X25519 keypair".into(),
+            })?;
+        let public_key = private_key
+            .compute_public_key()
+            .map_err(|_| ZincError::Crypto {
+                reason: "failed to compute X25519 public key".into(),
+            })?;
+        let mut public_bytes = [0u8; 32];
+        if public_key.as_ref().len() != 32 {
+            return Err(ZincError::Crypto {
+                reason: "unexpected X25519 public key length".into(),
+            });
+        }
+        public_bytes.copy_from_slice(public_key.as_ref());
+        Ok(Self {
+            private_key,
+            public_bytes,
+        })
+    }
+
+    pub fn public_bytes(&self) -> &[u8; 32] {
+        &self.public_bytes
+    }
+
+    pub fn derive_session_key(self, peer_public: &[u8]) -> Result<Vec<u8>, ZincError> {
+        if peer_public.len() != 32 {
+            return Err(ZincError::Protocol {
+                reason: "invalid X25519 peer public key length".into(),
+            });
+        }
+        let peer_key = UnparsedPublicKey::new(&X25519, peer_public);
+        agree_ephemeral(
+            self.private_key,
+            peer_key,
+            ZincError::Crypto {
+                reason: "X25519 key agreement failed".into(),
+            },
+            |shared_secret| {
+                let salt = Salt::new(HKDF_SHA256, b"zincdrop-x25519-session-v1");
+                let prk = salt.extract(shared_secret);
+                let info = [b"zincdrop/v1/session-key".as_slice()];
+                let okm = prk
+                    .expand(&info, Aes256KeyLen)
+                    .map_err(|_| ZincError::Crypto {
+                        reason: "HKDF session expand failed".into(),
+                    })?;
+                let mut key = vec![0u8; SESSION_KEY_LEN];
+                okm.fill(&mut key).map_err(|_| ZincError::Crypto {
+                    reason: "HKDF session fill failed".into(),
+                })?;
+                Ok(key)
+            },
+        )
+    }
 }
 
 /// Derives a unique AES-256-GCM key bound to session, stream ID, and direction.

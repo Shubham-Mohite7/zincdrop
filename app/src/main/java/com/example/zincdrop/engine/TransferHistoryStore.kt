@@ -47,6 +47,12 @@ class TransferHistoryStore(context: Context) {
     private val _turboMode = MutableStateFlow(prefs.getBoolean(KEY_TURBO_MODE, true))
     val turboMode: StateFlow<Boolean> = _turboMode.asStateFlow()
 
+    private val _pinEnabled = MutableStateFlow(prefs.getBoolean(KEY_PIN_ENABLED, false))
+    val pinEnabled: StateFlow<Boolean> = _pinEnabled.asStateFlow()
+
+    private val _securityPin = MutableStateFlow(prefs.getString(KEY_SECURITY_PIN, "") ?: "")
+    val securityPin: StateFlow<String> = _securityPin.asStateFlow()
+
     fun setDeviceName(name: String) {
         val clean = name.trim().ifEmpty { defaultDeviceName() }.take(32)
         prefs.edit().putString(KEY_DEVICE_NAME, clean).apply()
@@ -57,6 +63,20 @@ class TransferHistoryStore(context: Context) {
         prefs.edit().putBoolean(KEY_TURBO_MODE, enabled).apply()
         _turboMode.value = enabled
     }
+
+    fun setSecurityPin(pin: String, enabled: Boolean) {
+        val cleanPin = pin.filter { it.isDigit() }.take(6)
+        val active = enabled && cleanPin.length >= 4
+        prefs.edit()
+            .putString(KEY_SECURITY_PIN, cleanPin)
+            .putBoolean(KEY_PIN_ENABLED, active)
+            .apply()
+        _securityPin.value = cleanPin
+        _pinEnabled.value = active
+    }
+
+    fun activePinOrNull(): String? =
+        if (_pinEnabled.value && _securityPin.value.length >= 4) _securityPin.value else null
 
     fun addRecord(item: TransferHistoryItem) {
         val updated = (listOf(item) + _history.value).take(MAX_HISTORY_ITEMS)
@@ -121,6 +141,8 @@ class TransferHistoryStore(context: Context) {
         private const val PREFS_NAME = "zincdrop_prefs"
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_TURBO_MODE = "turbo_mode"
+        private const val KEY_PIN_ENABLED = "pin_enabled"
+        private const val KEY_SECURITY_PIN = "security_pin"
         private const val KEY_HISTORY_JSON = "transfer_history_v1"
         private const val MAX_HISTORY_ITEMS = 50
 
