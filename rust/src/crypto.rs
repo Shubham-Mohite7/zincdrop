@@ -69,11 +69,7 @@ pub struct StreamCipher {
 }
 
 impl StreamCipher {
-    pub fn new(
-        session_key: &[u8],
-        stream_id: u8,
-        direction: Direction,
-    ) -> Result<Self, ZincError> {
+    pub fn new(session_key: &[u8], stream_id: u8, direction: Direction) -> Result<Self, ZincError> {
         let raw = derive_stream_key(session_key, stream_id, direction)?;
         let unbound = UnboundKey::new(&AES_256_GCM, &raw).map_err(|_| ZincError::Crypto {
             reason: "invalid AES-256-GCM key".into(),

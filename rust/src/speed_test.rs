@@ -31,7 +31,8 @@ pub async fn run_server(
     let (streams, chunk_size) = validate_tuning(streams, chunk_size_bytes)?;
     let listener = create_tuned_listener(bind_addr)?;
     let total_received = Arc::new(AtomicU64::new(0));
-    let start_slot: Arc<tokio::sync::Mutex<Option<Instant>>> = Arc::new(tokio::sync::Mutex::new(None));
+    let start_slot: Arc<tokio::sync::Mutex<Option<Instant>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
     let done_notify = Arc::new(Notify::new());
 
     let mut tasks = JoinSet::new();
@@ -150,6 +151,7 @@ pub async fn run_server(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_client(
     peer_addr: SocketAddr,
     session_key: Vec<u8>,
