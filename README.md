@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/logo.svg" alt="ZincDrop Logo" width="84" height="84" />
+</p>
+
 # ZincDrop
 
 **Fast, encrypted, peer-to-peer Android file sharing.**  
