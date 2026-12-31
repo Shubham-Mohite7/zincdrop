@@ -394,24 +394,15 @@ fun MonochromeRadar(
         Canvas(modifier = Modifier.fillMaxSize()) {
             val maxR = size.minDimension / 2f
             val baseR = maxR * 0.34f
-            if (active) {
-                listOf(p1, p2, p3).forEach { raw ->
-                    val p = raw % 1f
-                    val radius = baseR + (maxR - baseR) * p
-                    drawCircle(
-                        color = Color.White.copy(alpha = (1f - p) * 0.24f),
-                        radius = radius,
-                        style = Stroke(width = 1.dp.toPx()),
-                    )
-                }
-            } else {
-                listOf(0.56f, 0.78f, 1.0f).forEach { factor ->
-                    drawCircle(
-                        color = ZincPalette.Hairline,
-                        radius = maxR * factor,
-                        style = Stroke(width = 0.75.dp.toPx()),
-                    )
-                }
+            val ringAlpha = if (active) 0.28f else 0.14f
+            listOf(p1, p2, p3).forEach { raw ->
+                val p = raw % 1f
+                val radius = baseR + (maxR - baseR) * p
+                drawCircle(
+                    color = Color.White.copy(alpha = (1f - p) * ringAlpha),
+                    radius = radius,
+                    style = Stroke(width = if (active) 1.1.dp.toPx() else 0.85.dp.toPx()),
+                )
             }
         }
         Surface(

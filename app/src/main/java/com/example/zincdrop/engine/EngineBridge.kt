@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.os.StatFs
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
@@ -319,7 +320,7 @@ class EngineBridge(
                             bytesTransferred = summary.bytesTransferred.toLong(),
                             totalBytes = summary.bytesTransferred.toLong(),
                             mbPerSec = summary.mbPerSec,
-                            status = "Saving to Downloads/ZincDrop...",
+                            status = "Saving to ${historyStore.saveLocationLabel.value}...",
                         )
 
                         val targets = synchronized(stagedTargets) { stagedTargets.toList() }
@@ -446,6 +447,15 @@ class EngineBridge(
         val fileName = relativePath.substringAfterLast('/')
         val subDir = relativePath.substringBeforeLast('/', "").trim('/')
         val mime = guessMimeType(fileName)
+
+        historyStore.saveLocationUri.value?.let { uriStr ->
+            val customTree = runCatching { Uri.parse(uriStr) }.getOrNull()
+            if (customTree != null) {
+                val saved = publishToCustomTree(customTree, stageFile, subDir, fileName, mime)
+                if (saved != null) return saved
+            }
+        }
+
         val relDir = if (subDir.isEmpty()) {
             "${Environment.DIRECTORY_DOWNLOADS}/ZincDrop"
         } else {
@@ -487,6 +497,67 @@ class EngineBridge(
         return runCatching {
             FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", destFile)
         }.getOrNull() ?: Uri.fromFile(destFile)
+    }
+
+    private fun publishToCustomTree(
+        treeUri: Uri,
+        stageFile: File,
+        subDir: String,
+        fileName: String,
+        mime: String,
+    ): Uri? {
+        return runCatching {
+            val cr = context.contentResolver
+            var parentDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            if (subDir.isNotEmpty()) {
+                for (segment in subDir.split('/').filter { it.isNotBlank() }) {
+                    parentDocId = findOrCreateChildDir(treeUri, parentDocId, segment) ?: return null
+                }
+            }
+            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+            val createdUri = DocumentsContract.createDocument(cr, parentDocUri, mime, fileName)
+                ?: return null
+            cr.openOutputStream(createdUri)?.use { out ->
+                stageFile.inputStream().use { input ->
+                    input.copyTo(out, bufferSize = 256 * 1024)
+                }
+            } ?: return null
+            createdUri
+        }.getOrNull()
+    }
+
+    private fun findOrCreateChildDir(
+        treeUri: Uri,
+        parentDocId: String,
+        dirName: String,
+    ): String? {
+        val cr = context.contentResolver
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        cr.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            while (cursor.moveToNext()) {
+                val name = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) else null
+                if (name == dirName && mime == DocumentsContract.Document.MIME_TYPE_DIR && idIdx >= 0) {
+                    return cursor.getString(idIdx)
+                }
+            }
+        }
+        val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+        val created = DocumentsContract.createDocument(
+            cr,
+            parentDocUri,
+            DocumentsContract.Document.MIME_TYPE_DIR,
+            dirName,
+        ) ?: return null
+        return DocumentsContract.getDocumentId(created)
     }
 
     private fun guessMimeType(name: String): String {

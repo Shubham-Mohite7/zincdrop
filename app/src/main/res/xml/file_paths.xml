@@ -3,4 +3,7 @@
     <external-files-path
         name="zincdrop_downloads"
         path="Download/ZincDrop/" />
+    <cache-path
+        name="apk_updates"
+        path="updates/" />
 </paths>
