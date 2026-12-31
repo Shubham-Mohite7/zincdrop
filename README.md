@@ -226,9 +226,18 @@ Every merge to `main`:
 
 <div align="center">
 
-### License
+### Community & License
 
-Released under the **MIT License**. See [LICENSE](LICENSE) and [SECURITY.md](SECURITY.md) for details.
+Released under the **MIT License**.
+
+<p>
+  <a href="CONTRIBUTING.md">Contributing</a> ·
+  <a href="CODE_OF_CONDUCT.md">Code of Conduct</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="SUPPORT.md">Support</a> ·
+  <a href="SECURITY.md">Security</a> ·
+  <a href="LICENSE">MIT License</a>
+</p>
 
 <sub>Built with Kotlin, Jetpack Compose, and Rust.</sub>
 
