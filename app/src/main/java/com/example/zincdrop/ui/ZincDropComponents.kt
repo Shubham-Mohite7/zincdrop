@@ -61,9 +61,74 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.zincdrop.ui.theme.ZincBlue
-import com.example.zincdrop.ui.theme.ZincIndigo
+import com.example.zincdrop.ui.theme.ZincCyan
+import com.example.zincdrop.ui.theme.ZincGlassBase
+import com.example.zincdrop.ui.theme.ZincGlassRim
+import com.example.zincdrop.ui.theme.ZincViolet
 import java.util.Locale
+import kotlin.random.Random
+
+/**
+ * Calm drifting starfield + subtle cyan/violet nebula glow so MainActivity
+ * blends seamlessly out of SplashActivity's hyperspace exit.
+ */
+@Composable
+fun CosmicBackdrop(modifier: Modifier = Modifier) {
+    val stars = remember {
+        val rng = Random(42)
+        List(110) {
+            Triple(
+                rng.nextFloat(),
+                rng.nextFloat(),
+                0.4f + rng.nextFloat() * 1.4f,
+            )
+        }
+    }
+    val transition = rememberInfiniteTransition(label = "cosmicDrift")
+    val drift by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 28000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "starDrift",
+    )
+
+    Canvas(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color.Black),
+    ) {
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(ZincCyan.copy(alpha = 0.14f), Color.Transparent),
+                center = Offset(size.width * 0.85f, size.height * 0.08f),
+                radius = size.minDimension * 0.85f,
+            ),
+            radius = size.minDimension * 0.85f,
+            center = Offset(size.width * 0.85f, size.height * 0.08f),
+        )
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(ZincViolet.copy(alpha = 0.13f), Color.Transparent),
+                center = Offset(size.width * 0.12f, size.height * 0.72f),
+                radius = size.minDimension * 0.9f,
+            ),
+            radius = size.minDimension * 0.9f,
+            center = Offset(size.width * 0.12f, size.height * 0.72f),
+        )
+        for ((sx, sy, radius) in stars) {
+            val y = ((sy + drift) % 1f) * size.height
+            val x = sx * size.width
+            drawCircle(
+                color = Color.White.copy(alpha = (0.14f + (radius / 2.6f)).coerceAtMost(0.55f)),
+                radius = radius,
+                center = Offset(x, y),
+            )
+        }
+    }
+}
 
 @Composable
 fun GlassSurfaceCard(
@@ -101,11 +166,11 @@ fun GlassSurfaceCard(
             .scale(scale)
             .clip(RoundedCornerShape(cornerRadius))
             .then(clickModifier),
-        color = MaterialTheme.colorScheme.surface,
+        color = ZincGlassBase,
         shape = RoundedCornerShape(cornerRadius),
         border = BorderStroke(
-            width = 0.5.dp,
-            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.85f),
+            width = 0.75.dp,
+            color = ZincGlassRim,
         ),
         shadowElevation = 0.dp,
     ) {
@@ -230,7 +295,7 @@ fun SpeedGaugeRing(
                 style = Stroke(width = stroke, cap = StrokeCap.Round),
             )
             drawArc(
-                brush = Brush.sweepGradient(listOf(primary, ZincIndigo, ZincBlue, primary)),
+                brush = Brush.sweepGradient(listOf(ZincCyan, ZincViolet, ZincCyan)),
                 startAngle = 150f,
                 sweepAngle = animatedSweep.coerceAtLeast(4f),
                 useCenter = false,
@@ -435,10 +500,10 @@ fun <T> FloatingDockNav(
     val haptic = LocalHapticFeedback.current
     Surface(
         modifier = modifier.fillMaxWidth(),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+        color = ZincGlassBase,
         shape = CircleShape,
-        shadowElevation = 14.dp,
-        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.9f)),
+        shadowElevation = 16.dp,
+        border = BorderStroke(0.75.dp, ZincGlassRim),
     ) {
         Row(
             modifier = Modifier

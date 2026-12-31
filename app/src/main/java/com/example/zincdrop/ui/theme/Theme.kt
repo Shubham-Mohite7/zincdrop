@@ -1,56 +1,38 @@
 package com.example.zincdrop.ui.theme
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
-val ZincBlue = Color(0xFF0071E3)
-val ZincBlueDark = Color(0xFF0A84FF)
-val ZincIndigo = Color(0xFF5E5CE6)
-val ZincGreen = Color(0xFF28CD41)
-val ZincGreenDark = Color(0xFF30D158)
-val ZincRed = Color(0xFFFF3B30)
+// Matched directly to the ZincDrop splash screen palette.
+val ZincCyan = Color(0xFF5AD2FF)
+val ZincViolet = Color(0xFFB18CFF)
+val ZincGreen = Color(0xFF30D158)
+val ZincRed = Color(0xFFFF453A)
 val ZincAmber = Color(0xFFFF9F0A)
+val ZincGlassBase = Color(0xD90E0E14) // argb(215, 14, 14, 20)
+val ZincGlassRim = Color(0x30FFFFFF)  // 0x30FFFFFF rim from splash tile
 
-private val LightColors = lightColorScheme(
-    primary = ZincBlue,
-    onPrimary = Color.White,
-    primaryContainer = Color(0xFFE8F2FC),
-    onPrimaryContainer = Color(0xFF003B78),
-    secondary = ZincGreen,
-    onSecondary = Color.White,
-    background = Color(0xFFF5F5F7),
-    onBackground = Color(0xFF111113),
-    surface = Color(0xFFFFFFFF),
-    onSurface = Color(0xFF111113),
-    surfaceVariant = Color(0xFFEBEBF0),
-    onSurfaceVariant = Color(0xFF6E6E73),
-    outlineVariant = Color(0xFFDCDCE2),
-    error = ZincRed,
-)
-
-private val DarkColors = darkColorScheme(
-    primary = ZincBlueDark,
-    onPrimary = Color.White,
-    primaryContainer = Color(0xFF0C2B4D),
-    onPrimaryContainer = Color(0xFFD6E9FF),
-    secondary = ZincGreenDark,
-    onSecondary = Color.Black,
+private val CosmicColors = darkColorScheme(
+    primary = ZincCyan,
+    onPrimary = Color(0xFF04131A),
+    primaryContainer = Color(0xFF142A36),
+    onPrimaryContainer = Color(0xFFD5F4FF),
+    secondary = ZincViolet,
+    onSecondary = Color(0xFF120B24),
     background = Color(0xFF000000),
     onBackground = Color(0xFFF5F5F7),
-    surface = Color(0xFF161618),
+    surface = ZincGlassBase,
     onSurface = Color(0xFFF5F5F7),
-    surfaceVariant = Color(0xFF262629),
-    onSurfaceVariant = Color(0xFF98989D),
-    outlineVariant = Color(0xFF2E2E32),
-    error = Color(0xFFFF453A),
+    surfaceVariant = Color(0xFF1D1D26),
+    onSurfaceVariant = Color(0xFFAEAEB2),
+    outlineVariant = ZincGlassRim,
+    error = ZincRed,
 )
 
 private val ZincTypography = Typography(
@@ -94,17 +76,16 @@ private val ZincTypography = Typography(
         fontSize = 11.sp,
         lineHeight = 14.sp,
         fontWeight = FontWeight.SemiBold,
-        letterSpacing = 0.6.sp,
+        letterSpacing = 0.8.sp,
     ),
 )
 
 @Composable
 fun ZincDropTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit,
 ) {
     MaterialTheme(
-        colorScheme = if (darkTheme) DarkColors else LightColors,
+        colorScheme = CosmicColors,
         typography = ZincTypography,
         content = content,
     )
