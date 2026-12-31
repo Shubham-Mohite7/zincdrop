@@ -1,64 +1,96 @@
 <div align="center">
 
-<img src="assets/logo.svg" alt="ZincDrop" width="96" height="96" />
+<img src="assets/banner.svg" alt="ZincDrop Banner" width="100%" />
 
-# ZincDrop
-
-**Direct. Encrypted. Blazing fast.**  
-Peer-to-peer Android file sharing with no router, no internet, no account, and no server.
+<br />
+<br />
 
 <p>
-  <img src="https://img.shields.io/badge/Android-10%2B%20(API%2029--37)-0E0E14?style=for-the-badge&logo=android&logoColor=30D158" alt="Android 10+" />
-  <img src="https://img.shields.io/badge/Rust-arm64--v8a%20(1.3%20MB)-0E0E14?style=for-the-badge&logo=rust&logoColor=5AD2FF" alt="Rust arm64-v8a" />
-  <img src="https://img.shields.io/badge/APK-4.8%20MB-0E0E14?style=for-the-badge&color=B18CFF" alt="4.8 MB APK" />
-  <img src="https://img.shields.io/badge/Encryption-AES--256--GCM-0E0E14?style=for-the-badge&color=5AD2FF" alt="AES-256-GCM" />
-  <img src="https://img.shields.io/badge/License-Ask%20First-0E0E14?style=for-the-badge&color=FF453A" alt="Ask First License" />
+  <a href="https://github.com/Shubham-Mohite7/zincdrop/releases/latest">
+    <img src="https://img.shields.io/github/v/release/Shubham-Mohite7/zincdrop?style=for-the-badge&label=Latest%20APK&color=FFFFFF&labelColor=141418" alt="Latest Release" />
+  </a>
+  <a href="https://github.com/Shubham-Mohite7/zincdrop/actions/workflows/build-apk.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/Shubham-Mohite7/zincdrop/build-apk.yml?branch=main&style=for-the-badge&label=Build&color=30D158&labelColor=141418" alt="Build Status" />
+  </a>
+  <a href="https://github.com/Shubham-Mohite7/zincdrop/stargazers">
+    <img src="https://img.shields.io/github/stars/Shubham-Mohite7/zincdrop?style=for-the-badge&color=FFD60A&labelColor=141418" alt="GitHub Stars" />
+  </a>
+  <img src="https://img.shields.io/badge/Android-10--17%20(API%2029--37)-30D158?style=for-the-badge&logo=android&logoColor=30D158&labelColor=141418" alt="Android 10 to 17" />
+  <img src="https://img.shields.io/badge/Rust-arm64--v8a-FFFFFF?style=for-the-badge&logo=rust&logoColor=FFFFFF&labelColor=141418" alt="Rust arm64-v8a" />
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-Ask%20First-FF453A?style=for-the-badge&labelColor=141418" alt="Ask First License" />
+  </a>
 </p>
 
+<h3>Direct Android-to-Android File Sharing.<br />Built with Kotlin, Jetpack Compose, Wi-Fi Direct, and Rust.</h3>
+
 <p>
-  <a href="#highlights">Highlights</a> ·
-  <a href="#architecture">Architecture</a> ·
-  <a href="#security-model">Security</a> ·
-  <a href="#permissions">Permissions</a> ·
-  <a href="#build-locally">Build</a> ·
-  <a href="#releases">Releases</a>
+  <a href="https://github.com/Shubham-Mohite7/zincdrop/releases/latest"><b>Download APK</b></a>
+  ·
+  <a href="#features"><b>Features</b></a>
+  ·
+  <a href="#architecture"><b>Architecture</b></a>
+  ·
+  <a href="#security-model"><b>Security</b></a>
+  ·
+  <a href="#build-locally"><b>Build from Source</b></a>
 </p>
+
+<sub>If you like the engineering behind ZincDrop, consider giving it a star on GitHub.</sub>
 
 </div>
 
 ---
 
-## Highlights
+## Why ZincDrop?
+
+Most Android file-sharing apps rely on home Wi-Fi routers, cloud relays, accounts, heavy runtimes, or push bytes across slow JVM/JNI bridges.
+
+ZincDrop pairs two phones **directly over Wi-Fi Direct (5 GHz with Auto fallback)** and hands raw Android file descriptors (`detachFd()`) straight into a **native Rust transfer engine**, keeping file bytes completely out of Kotlin memory while encrypting every chunk in flight.
+
+| Capability | Typical LAN / Cloud Apps | ZincDrop |
+| :--- | :--- | :--- |
+| **Network Requirement** | Shared router, hotspot, or internet | **Direct Wi-Fi Direct link (zero router, zero internet)** |
+| **Pairing Options** | Single flow or manual IP entry | **Nearby Device Search (No QR) or Instant QR Scan** |
+| **Data Path** | JVM heap copies across HTTP/WebSocket | **Zero-copy `detachFd()` directly into Rust (`tokio` + `socket2`)** |
+| **Key Exchange & Cipher** | Cleartext LAN HTTP or fixed TLS | **QR 256-bit key or Ephemeral X25519 ECDH + AES-256-GCM** |
+| **Verification & Resume** | Post-hoc size check or restart from zero | **Streaming BLAKE3 verification + manifest-scoped chunk resume** |
+| **Security PIN** | Rarely supported | **Optional 4 to 6 digit constant-time BLAKE3 PIN challenge** |
+| **APK Size** | 25 to 90+ MB | **7.2 MB** R8-minified APK (`3.1 MB` Rust `arm64-v8a` library) |
+
+---
+
+## Features
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>Instant QR Pairing</h3>
-      Receiver creates a random <code>DIRECT-ZD-...</code> 5 GHz Wi-Fi Direct group (with automatic band fallback). Sender scans one QR code and connects immediately.
+      <h3>Nearby Search or QR Pairing</h3>
+      Tap <b>Receive</b> to go live silently on the radar without popup clutter. Senders can find your phone by <b>Device Name</b> via Wi-Fi Direct DNS-SD (<code>_zincdrop._tcp</code>) with no QR scan, or scan the optional 5 GHz QR code in one step.
     </td>
     <td width="50%" valign="top">
-      <h3>Native Rust Engine</h3>
-      Built with <code>tokio</code>, <code>socket2</code>, <code>aws-lc-rs</code>, <code>blake3</code>, and <code>uniffi</code>. Ships as a stripped <b>1.3 MB</b> <code>arm64-v8a</code> library.
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>Zero-Copy Boundary</h3>
-      Kotlin opens Android SAF file descriptors and hands them straight to Rust via <code>detachFd()</code>. File bytes never cross the Kotlin/Rust boundary.
-    </td>
-    <td width="50%" valign="top">
-      <h3>Tiny 4.8 MB APK</h3>
-      Lightweight SF-style vector icons, R8 minification, and resource shrinking cut the release APK by <b>94%</b> (from 81 MB down to <b>4.8 MB</b>).
+      <h3>Native Rust Transfer Engine</h3>
+      Powered by <code>tokio</code>, <code>socket2</code>, <code>aws-lc-rs</code>, <code>blake3</code>, and <code>uniffi</code>. Interfaces are bound directly via <code>SO_BINDTODEVICE</code> + local P2P IP so cellular or home Wi-Fi never hijacks P2P routing.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>Built to Finish</h3>
-      1 to 4 parallel TCP streams, 1 to 4 MB chunks, bounded disk/network queues, small-file packing under <code>256 KiB</code>, and persistent chunk-level resume.
+      <h3>Optional PIN Security</h3>
+      Enable a 4 to 6 digit <b>Security PIN</b> in Settings. Verified cryptographically via a constant-time BLAKE3 challenge-response before any transfer prompt or disk write happens.
     </td>
     <td width="50%" valign="top">
-      <h3>Cosmic Glass UI</h3>
-      Launches with a deep-space galaxy splash screen, warp stars, neon cyan/violet ribbons, and synced haptics, flowing into a matching obsidian glass Compose UI.
+      <h3>Continuous Receive &amp; Resume</h3>
+      One persistent TCP listener stays online across back-to-back transfers. Small files pack together under <code>256 KiB</code>, while large files stream in parallel with bounded queues and chunk-level resume.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Product-First UX</h3>
+      Starts with a deep-space warp splash screen with precision-synced haptics, flowing into an OLED black monochrome UI with ambient stars, shooting stars, History with 1-tap file open, and custom SAF Save Location.
+    </td>
+    <td width="50%" valign="top">
+      <h3>Zero-Token In-App Updates</h3>
+      Monotonically versioned CI releases signed with a permanent release keystore. Check, verify SHA-256 + signature compatibility, and install updates directly inside <b>Settings &gt; Software Update</b> while preserving all app data.
     </td>
   </tr>
 </table>
@@ -70,20 +102,20 @@ Peer-to-peer Android file sharing with no router, no internet, no account, and n
 ```mermaid
 flowchart LR
     subgraph Sender["Sender Device"]
-        SUI["Kotlin + Compose UI<br/>QR Scanner · SAF Picker"]
-        SFD["detachFd()"]
-        SRUST["Rust Engine<br/>tokio · AES-256-GCM · BLAKE3"]
+        SUI["Kotlin + Compose UI<br/>Media / Docs / Folder · Nearby &amp; QR"]
+        SFD["ContentResolver.openFileDescriptor().detachFd()"]
+        SRUST["Rust Engine (zincdrop_core)<br/>X25519 · AES-256-GCM · BLAKE3 · SO_BINDTODEVICE"]
         SUI --> SFD --> SRUST
     end
 
-    subgraph Link["Direct 5 GHz Wi-Fi Direct"]
-        TCP["1 to 4 Parallel TCP Streams<br/>1 to 4 MB Encrypted Chunks"]
+    subgraph Link["Direct Wi-Fi Direct Link (5 GHz / Auto)"]
+        TCP["1 to 2 Parallel TCP Streams<br/>Packed Small Files · 1 to 2 MB Encrypted Chunks"]
     end
 
     subgraph Receiver["Receiver Device"]
-        RRUST["Rust Engine<br/>Consent · Verify · Resume"]
-        RFD["MediaStore FD"]
-        RUI["Kotlin + Compose UI<br/>QR Host · Foreground Service"]
+        RRUST["Rust ReceiveSession<br/>Persistent Listener · PIN Verify · Consent · Resume"]
+        RFD["POSIX Staging + BLAKE3 Verify"]
+        RUI["MediaStore Downloads/ZincDrop<br/>or Custom SAF Folder + History"]
         RRUST --> RFD --> RUI
     end
 
@@ -92,33 +124,34 @@ flowchart LR
 
 | Layer | Responsibility | Stack |
 | :--- | :--- | :--- |
-| **Android Shell** | UI, splash haptics, permissions, Wi-Fi Direct, QR pairing, foreground service | Kotlin, Jetpack Compose, Material 3, CameraX, ZXing |
-| **FFI Bridge** | Strongly typed boundary with zero file-byte copying | UniFFI (`0.33.0`) + JNA |
-| **Transfer Engine** | Multi-stream TCP, chunking, encryption, BLAKE3 verification, resume | Rust, `tokio`, `socket2`, `aws-lc-rs`, `blake3` |
+| **Android Shell** | Monochrome starfield UI, splash haptics, permissions, Wi-Fi Direct DNS-SD &amp; QR pairing, foreground service, OTA updater | Kotlin, Jetpack Compose, Material 3, CameraX, ZXing |
+| **FFI Bridge** | Strongly typed UniFFI objects (`ReceiveSession`, `TransferListener`, `PinInputProvider`, `ReceiveConsentProvider`) | UniFFI (`0.33.0`) + JNA |
+| **Transfer Engine** | Async sockets, P2P interface binding, X25519 ECDH, HKDF-SHA256, AES-256-GCM, BLAKE3, bounded pools, resume store | Rust, `tokio`, `socket2`, `aws-lc-rs`, `blake3` |
 
 ---
 
 ## Security Model
 
-- **Per-stream keys:** Derived via **HKDF-SHA256** from the QR session key, bound to stream ID and direction.
-- **Authenticated encryption:** Every chunk is sealed with **AES-256-GCM** using strictly monotonic 96-bit nonces (zero nonce reuse).
-- **End-to-end verification:** Every file is hashed with **BLAKE3** on send and verified on receive before completion.
-- **Untrusted metadata protection:** Incoming names and relative paths are sanitized to block path traversal (`..`), absolute paths, control characters, and drive prefixes.
-- **Consent first:** Free space is validated upfront, and the receiver must explicitly accept every incoming transfer before any file bytes are written.
+- **Dual key establishment:** QR pairing exchanges a 256-bit random session key optically; QR-less nearby pairing negotiates a fresh forward-secret **X25519** ephemeral session key via **HKDF-SHA256**.
+- **Per-stream, per-direction keys:** Each stream derives isolated sending and receiving keys with strictly monotonic 96-bit nonces under **AES-256-GCM** (zero nonce reuse).
+- **Zero-cleartext PIN verification:** When enabled, the receiver's 4 to 6 digit PIN is proved over the encrypted channel using a 16-byte random challenge and constant-time **BLAKE3** verification (`verify_slices_are_equal`).
+- **End-to-end integrity:** Streaming **BLAKE3** checksums verify every received file before publishing from staging storage.
+- **Untrusted metadata protection:** Path traversal (`..`), absolute paths, backslashes, control characters, and drive prefixes are rejected; free disk space is validated upfront; and no bytes are written without explicit user acceptance.
 
 ---
 
 ## Permissions
 
-Only the permissions required for each Android version are requested, with clear in-app rationale and graceful denial handling:
+Permissions are requested only when you invoke an action that needs them, with clear explanations and Settings recovery on denial:
 
 | Android Version | Permission | Purpose |
 | :--- | :--- | :--- |
-| **Android 13+ (API 33+)** | `NEARBY_WIFI_DEVICES` | Direct Wi-Fi Direct pairing (`neverForLocation`) |
-| **Android 17+ (API 37+)** | `ACCESS_LOCAL_NETWORK` | Direct TCP sockets over Wi-Fi Direct |
-| **Android 12 and older** | `ACCESS_FINE_LOCATION` | OS requirement for Wi-Fi Direct (never stored or sent) |
-| **All versions** | `CAMERA` | One-scan QR code pairing |
-| **All versions** | `POST_NOTIFICATIONS` / `FOREGROUND_SERVICE_DATA_SYNC` | Live speed, progress, and background transfers |
+| **Android 13+ (API 33+)** | `NEARBY_WIFI_DEVICES` | Discover nearby receivers and manage Wi-Fi Direct links (`neverForLocation`) |
+| **Android 17+ (API 37+)** | `ACCESS_LOCAL_NETWORK` | Open direct local TCP sockets between paired phones |
+| **Android 12 and older** | `ACCESS_FINE_LOCATION` | OS requirement for Wi-Fi Direct peer discovery (never stored or transmitted) |
+| **All versions** | `CAMERA` | Optional QR code pairing with torch support |
+| **All versions** | `POST_NOTIFICATIONS` / `FOREGROUND_SERVICE_DATA_SYNC` | Keep background transfers alive with live speed and an instant Stop action |
+| **Android 8+ (In-App Update)** | `REQUEST_INSTALL_PACKAGES` | Install verified release updates in place |
 | **All versions** | `VIBRATE` | Synced splash choreography and UI haptics |
 
 ---
@@ -127,27 +160,37 @@ Only the permissions required for each Android version are requested, with clear
 
 ```text
 zincdrop/
-├── .github/workflows/build-apk.yml   # Tests, native build, R8 APK, and GitHub Releases
-├── assets/logo.svg                   # Clean vector brand mark
+├── .github/
+│   ├── ISSUE_TEMPLATE/               # Structured bug report & feature request forms
+│   └── workflows/build-apk.yml       # Tests, Rust cross-build, signed R8 APK, GitHub Release + version.json
+├── assets/
+│   ├── banner.svg                    # Repository hero artwork
+│   └── logo.svg                      # Monochrome geometric brand mark
 ├── app/                              # Android app (Kotlin, Jetpack Compose, Material 3)
 │   └── src/main/java/com/example/zincdrop/
-│       ├── SplashActivity.kt         # Galaxy warp splash screen + synced haptics
-│       ├── engine/                   # UniFFI bridge, stream tuning, multi-peer, folder sync
-│       ├── model/                    # QR pairing payload codec
-│       ├── p2p/                      # Wi-Fi Direct 5 GHz controller + Auto fallback
-│       ├── permissions/              # Version-aware permission helper
-│       ├── qr/                       # ZXing QR generator
-│       ├── service/                  # Foreground dataSync transfer service
-│       └── ui/                       # Obsidian neon-glass UI, starfield, radar, gauge, icons
+│       ├── SplashActivity.kt         # Deep-space starfield splash + synced haptics
+│       ├── engine/
+│       │   ├── AppUpdater.kt         # Tokenless GitHub Releases checker + SHA-256 / cert verifier
+│       │   ├── EngineBridge.kt       # Persistent ReceiveSession, detachFd(), MediaStore & SAF writer
+│       │   ├── Phase4Features.kt     # SAF folder tree scanner
+│       │   └── TransferHistoryStore.kt # Preferences, PIN state, save location, transfer history
+│       ├── model/                    # ZD1 QR pairing codec
+│       ├── p2p/                      # Wi-Fi Direct controller, DNS-SD nearby discovery, OS iface lookup
+│       ├── permissions/              # Android 10 to 17 runtime permission helper
+│       ├── qr/                       # ZXing QR code generator
+│       ├── service/                  # Foreground dataSync service with instant Stop action
+│       └── ui/                       # Minimal starfield, shooting stars, radar, scanner, Settings
 ├── rust/                             # Native Rust engine (zincdrop_core)
 │   └── src/
-│       ├── crypto.rs                 # HKDF-SHA256 + AES-256-GCM + monotonic nonces
-│       ├── protocol.rs               # Framing, path sanitization, small-file packing
-│       ├── resume.rs                 # Persistent chunk-level resume store
-│       ├── socket.rs                 # Tuned TCP sockets (socket2)
-│       ├── speed_test.rs             # Multi-stream memory-to-memory speed test
-│       └── transfer.rs               # FD-based transfer engine with bounded queues
-└── scripts/build-rust.sh             # Cross-compiles arm64-v8a .so and generates UniFFI Kotlin
+│       ├── crypto.rs                 # X25519 ECDH, HKDF-SHA256, AES-256-GCM, BLAKE3 PIN proofs
+│       ├── error.rs                  # UniFFI-bridged typed error variants
+│       ├── protocol.rs               # Framed wire protocol, path sanitization, small-file packing
+│       ├── resume.rs                 # Manifest-scoped chunk resume store
+│       ├── socket.rs                 # SO_BINDTODEVICE + keepalive + cancellable async connect/accept
+│       ├── speed_test.rs             # Multi-stream throughput test core
+│       └── transfer.rs               # Concurrent multi-stream FD transfer engine
+├── scripts/build-rust.sh             # Cross-compiles arm64-v8a .so and generates UniFFI Kotlin bindings
+└── SECURITY.md                       # Vulnerability disclosure and crypto overview
 ```
 
 ---
@@ -157,40 +200,27 @@ zincdrop/
 **Requirements:** JDK 17 · Android SDK (`compileSdk 37.1`, `build-tools 37.0.0`, `ndk 29.0.14206865`, `cmake 3.31.6`) · Rust stable (`aarch64-linux-android`) · `cargo-ndk`
 
 ```bash
-# 1. Verify Rust formatting, lints, and unit tests
+# 1. Verify Rust formatting, strict Clippy lints, and unit tests
 cd rust
 cargo fmt --check && cargo clippy --lib -- -D warnings && cargo test --lib
 cd ..
 
-# 2. Cross-compile arm64-v8a engine and generate UniFFI Kotlin bindings
+# 2. Cross-compile arm64-v8a native library and regenerate UniFFI Kotlin bindings
 ./scripts/build-rust.sh
 
-# 3. Build the 4.8 MB R8-minified release APK
-./gradlew assembleRelease
+# 3. Build the R8-minified release APK (optionally pass custom versionCode / versionName)
+./gradlew assembleRelease --no-daemon
 ```
 
 ---
 
-## Releases
+## Automated Releases
 
-Every merge to `main` runs tests, builds the **4.8 MB** R8-minified `arm64-v8a` APK, generates `SHA256SUMS.txt`, and publishes a GitHub prerelease (`v<versionName>-build.<run_number>`). Pushing a tag (for example `v0.2.0`) publishes a full release.
-
-To sign CI builds with your own keystore, add these secrets under **Settings > Secrets and variables > Actions**:
-
-- `KEYSTORE_BASE64`
-- `ZINCDROP_KEYSTORE_PASSWORD`
-- `ZINCDROP_KEY_ALIAS`
-- `ZINCDROP_KEY_PASSWORD`
-
----
-
-## Roadmap
-
-- [x] **Phase 1:** Wi-Fi Direct 5 GHz pairing, QR flow, and memory-to-memory speed test (MB/s)
-- [x] **Phase 2:** Single and multiple file transfer with foreground service
-- [x] **Phase 3:** AES-256-GCM encryption, BLAKE3 verification, and chunk-level resume
-- [x] **Phase 4:** 1/2/4 stream tuning sweep, one-to-many sending, and folder sync
-- [x] **Polish:** Cosmic splash screen with synced haptics, obsidian neon-glass UI, custom adaptive icon, and 4.8 MB release APK
+Every merge to `main`:
+1. Runs all Rust unit tests and rebuilds the `arm64-v8a` native engine via `cargo-ndk`.
+2. Assigns monotonically increasing `versionCode` and `versionName` (`v0.1.<run_number>`, or tag semver on `v*` tags).
+3. Signs the R8-minified APK using the permanent CI release keystore so in-app updates preserve app data across upgrades.
+4. Publishes the APK, `SHA256SUMS.txt`, and `version.json` to [GitHub Releases](https://github.com/Shubham-Mohite7/zincdrop/releases).
 
 ---
 
@@ -198,9 +228,9 @@ To sign CI builds with your own keystore, add these secrets under **Settings > S
 
 ### License
 
-**Not open source.** You are welcome to look at the code.  
-Before using, copying, modifying, sharing, or distributing any part of ZincDrop, please ask first: **Shubham Mohite** (`mohite.exe@gmail.com`).  
-See [LICENSE](LICENSE) for details.
+**All Rights Reserved (Ask First).** You are welcome to inspect the code and download official releases.  
+Before copying, modifying, sharing, or distributing any part of ZincDrop, please request written permission from **Shubham Mohite** (`mohite.exe@gmail.com`).  
+See [LICENSE](LICENSE) and [SECURITY.md](SECURITY.md) for details.
 
 <sub>Built with Kotlin, Jetpack Compose, and Rust.</sub>
 
