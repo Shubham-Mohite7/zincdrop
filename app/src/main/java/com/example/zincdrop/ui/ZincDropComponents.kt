@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -49,7 +50,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -61,79 +61,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.zincdrop.ui.theme.ZincCyan
-import com.example.zincdrop.ui.theme.ZincGlassBase
-import com.example.zincdrop.ui.theme.ZincGlassRim
-import com.example.zincdrop.ui.theme.ZincViolet
+import com.example.zincdrop.ui.theme.ZincPalette
 import java.util.Locale
-import kotlin.random.Random
-
-/**
- * Calm drifting starfield + subtle cyan/violet nebula glow so MainActivity
- * blends seamlessly out of SplashActivity's hyperspace exit.
- */
-@Composable
-fun CosmicBackdrop(modifier: Modifier = Modifier) {
-    val stars = remember {
-        val rng = Random(42)
-        List(110) {
-            Triple(
-                rng.nextFloat(),
-                rng.nextFloat(),
-                0.4f + rng.nextFloat() * 1.4f,
-            )
-        }
-    }
-    val transition = rememberInfiniteTransition(label = "cosmicDrift")
-    val drift by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 28000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "starDrift",
-    )
-
-    Canvas(
-        modifier = modifier
-            .fillMaxSize()
-            .background(Color.Black),
-    ) {
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(ZincCyan.copy(alpha = 0.14f), Color.Transparent),
-                center = Offset(size.width * 0.85f, size.height * 0.08f),
-                radius = size.minDimension * 0.85f,
-            ),
-            radius = size.minDimension * 0.85f,
-            center = Offset(size.width * 0.85f, size.height * 0.08f),
-        )
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(ZincViolet.copy(alpha = 0.13f), Color.Transparent),
-                center = Offset(size.width * 0.12f, size.height * 0.72f),
-                radius = size.minDimension * 0.9f,
-            ),
-            radius = size.minDimension * 0.9f,
-            center = Offset(size.width * 0.12f, size.height * 0.72f),
-        )
-        for ((sx, sy, radius) in stars) {
-            val y = ((sy + drift) % 1f) * size.height
-            val x = sx * size.width
-            drawCircle(
-                color = Color.White.copy(alpha = (0.14f + (radius / 2.6f)).coerceAtMost(0.55f)),
-                radius = radius,
-                center = Offset(x, y),
-            )
-        }
-    }
-}
 
 @Composable
-fun GlassSurfaceCard(
+fun MonochromeCard(
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = 24.dp,
+    cornerRadius: Dp = 18.dp,
+    backgroundColor: Color = ZincPalette.Surface,
     onClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -141,15 +76,15 @@ fun GlassSurfaceCard(
     val interactionSource = remember { MutableInteractionSource() }
     val isPressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (isPressed && onClick != null) 0.97f else 1f,
+        targetValue = if (isPressed && onClick != null) 0.975f else 1f,
         animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
+            dampingRatio = Spring.DampingRatioNoBouncy,
             stiffness = Spring.StiffnessMedium,
         ),
-        label = "cardPressScale",
+        label = "cardScale",
     )
 
-    val clickModifier = if (onClick != null) {
+    val clickMod = if (onClick != null) {
         Modifier.clickable(
             interactionSource = interactionSource,
             indication = null,
@@ -165,128 +100,191 @@ fun GlassSurfaceCard(
         modifier = modifier
             .scale(scale)
             .clip(RoundedCornerShape(cornerRadius))
-            .then(clickModifier),
-        color = ZincGlassBase,
+            .then(clickMod),
+        color = backgroundColor,
         shape = RoundedCornerShape(cornerRadius),
-        border = BorderStroke(
-            width = 0.75.dp,
-            color = ZincGlassRim,
-        ),
-        shadowElevation = 0.dp,
+        border = BorderStroke(0.5.dp, ZincPalette.Hairline),
     ) {
         Column(content = content)
     }
 }
 
 @Composable
-fun AirDropRadarPulse(
-    active: Boolean,
-    accentColor: Color,
+fun MonochromeActionButton(
+    text: String,
+    icon: ImageVector? = null,
+    primary: Boolean = true,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    centerIcon: ImageVector,
 ) {
-    val transition = rememberInfiniteTransition(label = "radarPulse")
-    val phase1 by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2400, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
+    val haptic = LocalHapticFeedback.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (isPressed && enabled) 0.97f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMedium,
         ),
-        label = "ring1",
-    )
-    val phase2 by transition.animateFloat(
-        initialValue = 0.33f,
-        targetValue = 1.33f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2400, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "ring2",
-    )
-    val phase3 by transition.animateFloat(
-        initialValue = 0.66f,
-        targetValue = 1.66f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2400, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "ring3",
+        label = "buttonScale",
     )
 
-    Box(modifier = modifier, contentAlignment = Alignment.Center) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val maxRadius = size.minDimension / 2f
-            val baseRadius = maxRadius * 0.34f
-            listOf(phase1, phase2, phase3).forEach { raw ->
-                val p = raw % 1f
-                if (active) {
-                    val radius = baseRadius + (maxRadius - baseRadius) * p
-                    val alpha = (1f - p) * 0.28f
-                    drawCircle(
-                        color = accentColor.copy(alpha = alpha),
-                        radius = radius,
-                        style = Stroke(width = 1.5.dp.toPx()),
-                    )
-                } else {
-                    drawCircle(
-                        color = accentColor.copy(alpha = 0.08f),
-                        radius = baseRadius + (maxRadius - baseRadius) * p,
-                        style = Stroke(width = 1.dp.toPx()),
-                    )
-                }
-            }
-        }
-        Box(
-            modifier = Modifier
-                .size(54.dp)
-                .clip(CircleShape)
-                .background(
-                    Brush.linearGradient(
-                        colors = listOf(accentColor, accentColor.copy(alpha = 0.78f))
-                    )
-                ),
-            contentAlignment = Alignment.Center,
+    val bg = when {
+        !enabled -> ZincPalette.SurfaceMuted
+        primary -> ZincPalette.Accent
+        else -> ZincPalette.SurfaceElevated
+    }
+    val fg = when {
+        !enabled -> ZincPalette.LabelTertiary
+        primary -> ZincPalette.OnAccent
+        else -> ZincPalette.LabelPrimary
+    }
+    val border = if (!primary) BorderStroke(0.5.dp, ZincPalette.Hairline) else null
+
+    Surface(
+        modifier = modifier
+            .scale(scale)
+            .height(52.dp)
+            .clip(CircleShape)
+            .clickable(
+                enabled = enabled,
+                interactionSource = interactionSource,
+                indication = null,
+            ) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onClick()
+            },
+        color = bg,
+        shape = CircleShape,
+        border = border,
+    ) {
+        Row(
+            modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
         ) {
-            Icon(
-                imageVector = centerIcon,
-                contentDescription = null,
-                tint = Color.White,
-                modifier = Modifier.size(26.dp),
+            if (icon != null) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = fg,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+            }
+            Text(
+                text = text,
+                style = MaterialTheme.typography.titleMedium,
+                color = fg,
+                maxLines = 1,
             )
         }
     }
 }
 
+/**
+ * Restrained monochrome AirDrop-style concentric radar rings (zero gradients).
+ */
 @Composable
-fun SpeedGaugeRing(
+fun MonochromeRadar(
+    active: Boolean,
+    centerIcon: ImageVector,
+    modifier: Modifier = Modifier,
+) {
+    val transition = rememberInfiniteTransition(label = "monochromeRadar")
+    val p1 by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(2600, easing = LinearEasing), RepeatMode.Restart),
+        label = "r1",
+    )
+    val p2 by transition.animateFloat(
+        initialValue = 0.33f,
+        targetValue = 1.33f,
+        animationSpec = infiniteRepeatable(tween(2600, easing = LinearEasing), RepeatMode.Restart),
+        label = "r2",
+    )
+    val p3 by transition.animateFloat(
+        initialValue = 0.66f,
+        targetValue = 1.66f,
+        animationSpec = infiniteRepeatable(tween(2600, easing = LinearEasing), RepeatMode.Restart),
+        label = "r3",
+    )
+
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val maxR = size.minDimension / 2f
+            val baseR = maxR * 0.34f
+            if (active) {
+                listOf(p1, p2, p3).forEach { raw ->
+                    val p = raw % 1f
+                    val radius = baseR + (maxR - baseR) * p
+                    drawCircle(
+                        color = Color.White.copy(alpha = (1f - p) * 0.24f),
+                        radius = radius,
+                        style = Stroke(width = 1.dp.toPx()),
+                    )
+                }
+            } else {
+                listOf(0.56f, 0.78f, 1.0f).forEach { factor ->
+                    drawCircle(
+                        color = ZincPalette.Hairline,
+                        radius = maxR * factor,
+                        style = Stroke(width = 0.75.dp.toPx()),
+                    )
+                }
+            }
+        }
+        Surface(
+            modifier = Modifier.size(64.dp),
+            shape = CircleShape,
+            color = if (active) Color.White else ZincPalette.SurfaceElevated,
+            border = if (active) null else BorderStroke(0.5.dp, ZincPalette.Hairline),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = centerIcon,
+                    contentDescription = null,
+                    tint = if (active) Color.Black else Color.White,
+                    modifier = Modifier.size(26.dp),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Pure monochrome solid arc throughput gauge with tabular numerals.
+ */
+@Composable
+fun MonochromeSpeedGauge(
     mbPerSec: Double?,
     progress: Float,
     statusText: String,
     modifier: Modifier = Modifier,
 ) {
+    val sweepTarget = (mbPerSec?.div(180.0) ?: progress.toDouble()).toFloat().coerceIn(0f, 1f) * 240f
     val animatedSweep by animateFloatAsState(
-        targetValue = (mbPerSec?.div(180.0) ?: progress.toDouble()).toFloat().coerceIn(0f, 1f) * 240f,
-        animationSpec = tween(durationMillis = 450, easing = FastOutSlowInEasing),
-        label = "gaugeSweep",
+        targetValue = sweepTarget,
+        animationSpec = tween(durationMillis = 380, easing = FastOutSlowInEasing),
+        label = "monoGaugeSweep",
     )
-    val trackColor = MaterialTheme.colorScheme.surfaceVariant
-    val primary = MaterialTheme.colorScheme.primary
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(220.dp),
+            .height(228.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(modifier = Modifier.size(204.dp)) {
-            val stroke = 14.dp.toPx()
+        Canvas(modifier = Modifier.size(208.dp)) {
+            val stroke = 10.dp.toPx()
             val inset = stroke / 2f
             val arcSize = Size(size.width - stroke, size.height - stroke)
             val topLeft = Offset(inset, inset)
 
             drawArc(
-                color = trackColor,
+                color = ZincPalette.SurfaceMuted,
                 startAngle = 150f,
                 sweepAngle = 240f,
                 useCenter = false,
@@ -294,43 +292,45 @@ fun SpeedGaugeRing(
                 size = arcSize,
                 style = Stroke(width = stroke, cap = StrokeCap.Round),
             )
-            drawArc(
-                brush = Brush.sweepGradient(listOf(ZincCyan, ZincViolet, ZincCyan)),
-                startAngle = 150f,
-                sweepAngle = animatedSweep.coerceAtLeast(4f),
-                useCenter = false,
-                topLeft = topLeft,
-                size = arcSize,
-                style = Stroke(width = stroke, cap = StrokeCap.Round),
-            )
+            if (animatedSweep > 0.5f) {
+                drawArc(
+                    color = Color.White,
+                    startAngle = 150f,
+                    sweepAngle = animatedSweep,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = Stroke(width = stroke, cap = StrokeCap.Round),
+                )
+            }
         }
 
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
                 text = "THROUGHPUT",
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = ZincPalette.LabelSecondary,
             )
-            Spacer(modifier = Modifier.height(2.dp))
+            Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = mbPerSec?.let { String.format(Locale.US, "%.1f", it) } ?: "0.0",
                 style = MaterialTheme.typography.displaySmall.copy(
-                    fontSize = 46.sp,
-                    lineHeight = 50.sp,
+                    fontSize = 48.sp,
+                    lineHeight = 52.sp,
                     fontFeatureSettings = "tnum",
                 ),
-                color = MaterialTheme.colorScheme.onSurface,
+                color = ZincPalette.LabelPrimary,
             )
             Text(
                 text = "MB/s",
                 style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = ZincPalette.LabelSecondary,
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
                 text = statusText,
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = ZincPalette.LabelTertiary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(horizontal = 24.dp),
@@ -339,8 +339,11 @@ fun SpeedGaugeRing(
     }
 }
 
+/**
+ * Authentic iOS-style solid monochrome segmented control with spring thumb.
+ */
 @Composable
-fun AppleSegmentedControl(
+fun MonochromeSegmentedControl(
     options: List<Int>,
     selected: Int,
     label: (Int) -> String,
@@ -353,19 +356,19 @@ fun AppleSegmentedControl(
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .height(40.dp)
-            .clip(CircleShape)
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .padding(3.dp),
+            .height(38.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(ZincPalette.SurfaceMuted)
+            .padding(2.dp),
     ) {
         val segmentWidth = maxWidth / options.size
         val thumbOffset by animateDpAsState(
             targetValue = segmentWidth * selectedIndex,
             animationSpec = spring(
-                dampingRatio = Spring.DampingRatioLowBouncy,
+                dampingRatio = Spring.DampingRatioNoBouncy,
                 stiffness = Spring.StiffnessMediumLow,
             ),
-            label = "segmentThumb",
+            label = "thumbSlide",
         )
 
         Box(
@@ -373,27 +376,23 @@ fun AppleSegmentedControl(
                 .offset(x = thumbOffset)
                 .width(segmentWidth)
                 .fillMaxHeight()
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.surface),
+                .clip(RoundedCornerShape(8.dp))
+                .background(Color.White),
         )
 
         Row(modifier = Modifier.fillMaxSize()) {
             options.forEach { option ->
                 val isSelected = option == selected
-                val textColor by animateColorAsState(
-                    targetValue = if (isSelected) {
-                        MaterialTheme.colorScheme.onSurface
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                    animationSpec = tween(180),
-                    label = "segmentText",
+                val fg by animateColorAsState(
+                    targetValue = if (isSelected) Color.Black else ZincPalette.LabelSecondary,
+                    animationSpec = tween(160),
+                    label = "segFg",
                 )
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .clip(CircleShape)
+                        .clip(RoundedCornerShape(8.dp))
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
@@ -407,7 +406,7 @@ fun AppleSegmentedControl(
                         text = label(option),
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                        color = textColor,
+                        color = fg,
                     )
                 }
             }
@@ -416,151 +415,171 @@ fun AppleSegmentedControl(
 }
 
 @Composable
-fun InsetGroupedSection(
-    header: String,
+fun GroupedSection(
+    title: String,
+    footer: String? = null,
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Column(modifier = modifier.fillMaxWidth()) {
         Text(
-            text = header.uppercase(Locale.US),
+            text = title.uppercase(Locale.US),
             style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = ZincPalette.LabelSecondary,
             modifier = Modifier.padding(start = 16.dp, bottom = 6.dp),
         )
-        GlassSurfaceCard(cornerRadius = 20.dp) {
+        MonochromeCard(cornerRadius = 16.dp) {
             content()
+        }
+        if (footer != null) {
+            Text(
+                text = footer,
+                style = MaterialTheme.typography.labelMedium,
+                color = ZincPalette.LabelTertiary,
+                modifier = Modifier.padding(start = 16.dp, top = 6.dp, end = 16.dp),
+            )
         }
     }
 }
 
 @Composable
-fun GroupedInfoRow(
-    icon: ImageVector,
-    iconTint: Color,
+fun GroupedRow(
     label: String,
-    value: String,
+    value: String? = null,
+    subtitle: String? = null,
+    leadingIcon: ImageVector? = null,
+    valueColor: Color = ZincPalette.LabelSecondary,
+    showChevron: Boolean = false,
     showDivider: Boolean = true,
+    onClick: (() -> Unit)? = null,
 ) {
+    val clickMod = if (onClick != null) {
+        Modifier.clickable(onClick = onClick)
+    } else {
+        Modifier
+    }
+
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .then(clickMod)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                modifier = Modifier
-                    .size(28.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(iconTint.copy(alpha = 0.14f)),
-                contentAlignment = Alignment.Center,
-            ) {
+            if (leadingIcon != null) {
                 Icon(
-                    imageVector = icon,
+                    imageVector = leadingIcon,
                     contentDescription = null,
-                    tint = iconTint,
+                    tint = ZincPalette.LabelPrimary,
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = ZincPalette.LabelPrimary,
+                )
+                if (subtitle != null) {
+                    Spacer(modifier = Modifier.height(1.dp))
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = ZincPalette.LabelSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (value != null) {
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = valueColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (showChevron) {
+                Spacer(modifier = Modifier.width(6.dp))
+                Icon(
+                    imageVector = ZincIcons.ChevronRight,
+                    contentDescription = null,
+                    tint = ZincPalette.LabelTertiary,
                     modifier = Modifier.size(16.dp),
                 )
             }
-            Spacer(modifier = Modifier.width(12.dp))
-            Text(
-                text = label,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                text = value,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
         }
         if (showDivider) {
             HorizontalDivider(
-                modifier = Modifier.padding(start = 56.dp),
+                modifier = Modifier.padding(start = if (leadingIcon != null) 48.dp else 16.dp),
                 thickness = 0.5.dp,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
+                color = ZincPalette.Hairline,
             )
         }
     }
 }
 
 @Composable
-fun <T> FloatingDockNav(
+fun <T> AppleTabBar(
     items: List<T>,
     selected: T,
     iconFor: (T) -> ImageVector,
     labelFor: (T) -> String,
     onSelect: (T) -> Unit,
-    modifier: Modifier = Modifier,
 ) {
     val haptic = LocalHapticFeedback.current
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        color = ZincGlassBase,
-        shape = CircleShape,
-        shadowElevation = 16.dp,
-        border = BorderStroke(0.75.dp, ZincGlassRim),
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(ZincPalette.Canvas)
+            .navigationBarsPadding(),
     ) {
+        HorizontalDivider(thickness = 0.5.dp, color = ZincPalette.Hairline)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .height(62.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             items.forEach { item ->
                 val isSelected = item == selected
-                val bgColor by animateColorAsState(
-                    targetValue = if (isSelected) {
-                        MaterialTheme.colorScheme.primaryContainer
-                    } else {
-                        Color.Transparent
-                    },
-                    animationSpec = tween(220),
-                    label = "navPillBg",
+                val color by animateColorAsState(
+                    targetValue = if (isSelected) Color.White else ZincPalette.LabelTertiary,
+                    animationSpec = tween(150),
+                    label = "tabColor",
                 )
-                val fgColor by animateColorAsState(
-                    targetValue = if (isSelected) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                    animationSpec = tween(220),
-                    label = "navPillFg",
-                )
-                Row(
+                Column(
                     modifier = Modifier
-                        .clip(CircleShape)
-                        .background(bgColor)
+                        .weight(1f)
+                        .fillMaxHeight()
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                         ) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             onSelect(item)
-                        }
-                        .padding(horizontal = 18.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
                 ) {
                     Icon(
                         imageVector = iconFor(item),
                         contentDescription = labelFor(item),
-                        tint = fgColor,
-                        modifier = Modifier.size(19.dp),
+                        tint = color,
+                        modifier = Modifier.size(22.dp),
                     )
-                    if (isSelected) {
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = labelFor(item),
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = fgColor,
-                        )
-                    }
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = labelFor(item),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontSize = 11.sp,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = color,
+                    )
                 }
             }
         }
