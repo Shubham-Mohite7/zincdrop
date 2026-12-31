@@ -15,9 +15,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -25,15 +25,16 @@ import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
 fun QrScannerView(
     modifier: Modifier = Modifier,
     onQrDetected: (String) -> Unit,
 ) {
-    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val executor = remember { Executors.newSingleThreadExecutor() }
+    val decodedOnce = remember { AtomicBoolean(false) }
     val reader = remember {
         MultiFormatReader().apply {
             setHints(
@@ -73,9 +74,13 @@ fun QrScannerView(
                     .build()
                     .also { imageAnalysis ->
                         imageAnalysis.setAnalyzer(executor) { proxy ->
-                            decodeProxy(reader, proxy)?.let { text ->
-                                ContextCompat.getMainExecutor(ctx).execute {
-                                    onQrDetected(text)
+                            if (!decodedOnce.get()) {
+                                decodeProxy(reader, proxy)?.let { text ->
+                                    if (decodedOnce.compareAndSet(false, true)) {
+                                        ContextCompat.getMainExecutor(ctx).execute {
+                                            onQrDetected(text)
+                                        }
+                                    }
                                 }
                             }
                             proxy.close()
@@ -99,17 +104,35 @@ fun QrScannerView(
 
 private fun decodeProxy(reader: MultiFormatReader, image: ImageProxy): String? {
     val plane = image.planes.firstOrNull() ?: return null
+    val width = image.width
+    val height = image.height
+    val rowStride = plane.rowStride
     val buffer = plane.buffer
-    val data = ByteArray(buffer.remaining())
-    buffer.get(data)
+    buffer.rewind()
+
+    // Strip row padding bytes when rowStride > width so ZXing receives clean luminance rows.
+    val yData = if (rowStride == width) {
+        ByteArray(width * height).also { buffer.get(it) }
+    } else {
+        ByteArray(width * height).also { out ->
+            val row = ByteArray(rowStride)
+            for (y in 0 until height) {
+                val toRead = minOf(rowStride, buffer.remaining())
+                if (toRead <= 0) break
+                buffer.get(row, 0, toRead)
+                System.arraycopy(row, 0, out, y * width, minOf(width, toRead))
+            }
+        }
+    }
+
     val source = PlanarYUVLuminanceSource(
-        data,
-        image.width,
-        image.height,
+        yData,
+        width,
+        height,
         0,
         0,
-        image.width,
-        image.height,
+        width,
+        height,
         false,
     )
     return try {

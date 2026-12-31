@@ -24,6 +24,7 @@ import uniffi.zincdrop_core.TransferListener
 import uniffi.zincdrop_core.TransferSummary
 import uniffi.zincdrop_core.cancelActiveTransfer
 import uniffi.zincdrop_core.receiveFilesWithFds
+import uniffi.zincdrop_core.runLoopbackSpeedTest
 import uniffi.zincdrop_core.runSpeedTestClient
 import uniffi.zincdrop_core.sanitizeFileName
 import uniffi.zincdrop_core.sendFilesWithFds
@@ -263,6 +264,67 @@ class EngineBridge(private val context: Context) {
         } finally {
             TransferForegroundService.stop(context)
         }
+    }
+
+    suspend fun runLoopbackBenchmark(
+        totalMb: Long,
+        streams: Int,
+        chunkSizeMb: Int,
+        encrypted: Boolean,
+    ): Result<SpeedTestResult> = withContext(Dispatchers.IO) {
+        try {
+            val totalBytes = totalMb * 1024L * 1024L
+            _progress.value = EngineProgress(active = true, totalBytes = totalBytes, status = "Running loopback...")
+            val result = runLoopbackSpeedTest(
+                totalBytes = totalBytes.toULong(),
+                streams = streams.toUByte(),
+                chunkSizeBytes = (chunkSizeMb * 1024 * 1024).toUInt(),
+                encrypted = encrypted,
+                listener = makeListener("Loopback Benchmark"),
+            )
+            _progress.value = EngineProgress(
+                active = false,
+                bytesTransferred = result.bytesTransferred.toLong(),
+                totalBytes = result.bytesTransferred.toLong(),
+                mbPerSec = result.mbPerSec,
+                status = String.format(Locale.US, "Loopback: %.1f MB/s (%d ms)", result.mbPerSec, result.durationMs.toLong()),
+            )
+            Result.success(result)
+        } catch (t: Throwable) {
+            _progress.value = EngineProgress(active = false, status = t.message ?: "Benchmark failed")
+            Result.failure(t)
+        }
+    }
+
+    suspend fun runLoopbackSweep(
+        totalMb: Long,
+        chunkSizeMb: Int,
+        encrypted: Boolean,
+        onStep: (StreamBenchmarkResult) -> Unit,
+    ): Result<List<StreamBenchmarkResult>> = withContext(Dispatchers.IO) {
+        val results = mutableListOf<StreamBenchmarkResult>()
+        for (streamCount in listOf(1, 2, 4)) {
+            val res = runLoopbackBenchmark(
+                totalMb = totalMb,
+                streams = streamCount,
+                chunkSizeMb = chunkSizeMb,
+                encrypted = encrypted,
+            )
+            res.onSuccess { speed ->
+                val item = StreamBenchmarkResult(
+                    streams = streamCount,
+                    mbPerSec = speed.mbPerSec,
+                    durationMs = speed.durationMs.toLong(),
+                    chunkSizeMb = chunkSizeMb,
+                    encrypted = encrypted,
+                )
+                results += item
+                onStep(item)
+            }.onFailure { err ->
+                return@withContext Result.failure(err)
+            }
+        }
+        Result.success(results)
     }
 
     fun respondToOffer(accept: Boolean) {

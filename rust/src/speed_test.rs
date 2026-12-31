@@ -19,6 +19,7 @@ pub struct SpeedTestResult {
     pub encrypted: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_server(
     bind_addr: SocketAddr,
     session_key: Vec<u8>,
@@ -26,6 +27,7 @@ pub async fn run_server(
     chunk_size_bytes: u32,
     encrypted: bool,
     cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
     on_progress: Arc<dyn Fn(u64, u64, f64) + Send + Sync>,
 ) -> Result<SpeedTestResult, ZincError> {
     let (streams, chunk_size) = validate_tuning(streams, chunk_size_bytes)?;
@@ -37,7 +39,13 @@ pub async fn run_server(
 
     let mut tasks = JoinSet::new();
     for stream_idx in 0..streams {
-        let (mut socket, _) = listener.accept().await?;
+        let (mut socket, _) = tokio::select! {
+            res = listener.accept() => res?,
+            _ = cancel_notify.notified() => return Err(ZincError::Cancelled),
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ZincError::Cancelled);
+        }
         tune_stream(&socket)?;
         let key = session_key.clone();
         let total_received = total_received.clone();

@@ -15,7 +15,7 @@ use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 const DISK_QUEUE_CAPACITY: usize = 8;
 
@@ -309,6 +309,7 @@ pub async fn receive_files<F>(
     chunk_size_bytes: u32,
     state_dir: String,
     cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
     consent_fn: F,
     on_progress: Arc<dyn Fn(u64, u64, f64) + Send + Sync>,
 ) -> Result<TransferSummary, ZincError>
@@ -317,7 +318,13 @@ where
 {
     let (_streams, chunk_size) = validate_tuning(streams, chunk_size_bytes)?;
     let listener = create_tuned_listener(bind_addr)?;
-    let (mut socket, _) = listener.accept().await?;
+    let (mut socket, _) = tokio::select! {
+        res = listener.accept() => res?,
+        _ = cancel_notify.notified() => return Err(ZincError::Cancelled),
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ZincError::Cancelled);
+    }
     tune_stream(&socket)?;
 
     let rx_cipher = StreamCipher::new(&session_key, 0, Direction::SenderToReceiver)?;

@@ -13,11 +13,13 @@ use crate::transfer::{AcceptedFileFd, IncomingFileOffer, OutgoingFileFd, Transfe
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use tokio::sync::Notify;
 
 uniffi::setup_scaffolding!();
 
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static ACTIVE_CANCEL: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+static ACTIVE_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
@@ -29,10 +31,11 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-fn reset_cancel_flag() -> Arc<AtomicBool> {
+fn reset_cancel_signals() -> (Arc<AtomicBool>, Arc<Notify>) {
     let flag = ACTIVE_CANCEL.get_or_init(|| Arc::new(AtomicBool::new(false)));
     flag.store(false, Ordering::SeqCst);
-    flag.clone()
+    let notify = ACTIVE_NOTIFY.get_or_init(|| Arc::new(Notify::new()));
+    (flag.clone(), notify.clone())
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -86,8 +89,12 @@ pub fn cancel_active_transfer() {
     if let Some(flag) = ACTIVE_CANCEL.get() {
         flag.store(true, Ordering::SeqCst);
     }
+    if let Some(notify) = ACTIVE_NOTIFY.get() {
+        notify.notify_waiters();
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[uniffi::export]
 pub fn start_speed_test_server(
     bind_addr: String,
@@ -104,7 +111,7 @@ pub fn start_speed_test_server(
             .map_err(|_| ZincError::InvalidArgument {
                 reason: format!("invalid bind address: {bind_addr}:{port}"),
             })?;
-    let cancel = reset_cancel_flag();
+    let (cancel, notify) = reset_cancel_signals();
     let cb = Arc::new(move |sent, total, mbps| {
         listener.on_progress(sent, total, mbps);
     });
@@ -115,6 +122,7 @@ pub fn start_speed_test_server(
         chunk_size_bytes,
         encrypted,
         cancel,
+        notify,
         cb,
     ))
 }
@@ -137,7 +145,7 @@ pub fn run_speed_test_client(
             .map_err(|_| ZincError::InvalidArgument {
                 reason: format!("invalid peer address: {peer_addr}:{port}"),
             })?;
-    let cancel = reset_cancel_flag();
+    let (cancel, _notify) = reset_cancel_signals();
     let cb = Arc::new(move |sent, total, mbps| {
         listener.on_progress(sent, total, mbps);
     });
@@ -151,6 +159,61 @@ pub fn run_speed_test_client(
         cancel,
         cb,
     ))
+}
+
+/// Runs an in-process localhost speed test (server + client on 127.0.0.1)
+/// so users can benchmark their device's Rust engine on a single phone.
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn run_loopback_speed_test(
+    total_bytes: u64,
+    streams: u8,
+    chunk_size_bytes: u32,
+    encrypted: bool,
+    listener: Box<dyn TransferListener>,
+) -> Result<SpeedTestResult, ZincError> {
+    let key = crypto::generate_session_key()?;
+    let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = probe.local_addr()?;
+    drop(probe);
+
+    let (cancel, notify) = reset_cancel_signals();
+    let cb = Arc::new(move |sent, total, mbps| {
+        listener.on_progress(sent, total, mbps);
+    });
+
+    runtime().block_on(async move {
+        let cancel_s = cancel.clone();
+        let notify_s = notify.clone();
+        let key_s = key.clone();
+        let server_task = tokio::spawn(async move {
+            speed_test::run_server(
+                addr,
+                key_s,
+                streams,
+                chunk_size_bytes,
+                encrypted,
+                cancel_s,
+                notify_s,
+                Arc::new(|_, _, _| {}),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let client_res = speed_test::run_client(
+            addr,
+            key,
+            total_bytes,
+            streams,
+            chunk_size_bytes,
+            encrypted,
+            cancel,
+            cb,
+        )
+        .await?;
+        let _ = server_task.await;
+        Ok(client_res)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -171,7 +234,7 @@ pub fn send_files_with_fds(
             .map_err(|_| ZincError::InvalidArgument {
                 reason: format!("invalid peer address: {peer_addr}:{port}"),
             })?;
-    let cancel = reset_cancel_flag();
+    let (cancel, _notify) = reset_cancel_signals();
     let cb = Arc::new(move |sent, total, mbps| {
         listener.on_progress(sent, total, mbps);
     });
@@ -206,7 +269,7 @@ pub fn receive_files_with_fds(
             .map_err(|_| ZincError::InvalidArgument {
                 reason: format!("invalid bind address: {bind_addr}:{port}"),
             })?;
-    let cancel = reset_cancel_flag();
+    let (cancel, notify) = reset_cancel_signals();
     let cb = Arc::new(move |sent, total, mbps| {
         listener.on_progress(sent, total, mbps);
     });
@@ -218,6 +281,7 @@ pub fn receive_files_with_fds(
         chunk_size_bytes,
         state_dir,
         cancel,
+        notify,
         move |offers| consent.request_accept(offers),
         cb,
     ))
@@ -301,6 +365,7 @@ mod tests {
 
         let key_s = key.clone();
         let cancel_s = Arc::new(AtomicBool::new(false));
+        let notify_s = Arc::new(Notify::new());
         let server = tokio::spawn(async move {
             speed_test::run_server(
                 addr,
@@ -309,6 +374,7 @@ mod tests {
                 1024 * 1024,
                 true,
                 cancel_s,
+                notify_s,
                 Arc::new(|_, _, _| {}),
             )
             .await
