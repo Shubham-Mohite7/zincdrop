@@ -26,12 +26,10 @@ data class RemoteReleaseInfo(
     val versionName: String,
     val versionCode: Int,
     val apkName: String,
-    val apkApiUrl: String,
-    val apkBrowserUrl: String,
+    val apkDownloadUrl: String,
     val apkSizeBytes: Long,
     val expectedSha256: String?,
     val releaseNotes: String,
-    val htmlUrl: String,
 )
 
 sealed interface UpdateState {
@@ -46,13 +44,13 @@ sealed interface UpdateState {
         val sha256Verified: Boolean,
         val signatureMatchesInstalled: Boolean,
     ) : UpdateState
-    data object NeedsAuthOrLocalApk : UpdateState
     data class Error(val message: String) : UpdateState
 }
 
 /**
- * Checks GitHub Releases for newer ZincDrop versions, downloads the APK into cacheDir/updates,
- * verifies SHA-256 and signing certificate compatibility, and launches Android's in-place installer.
+ * Checks public GitHub Releases directly (no GitHub token required), downloads the APK,
+ * verifies SHA-256 checksum & signing key compatibility, and triggers an in-place upgrade
+ * that preserves all user app data.
  */
 class AppUpdater(private val context: Context) {
     private val appContext = context.applicationContext
@@ -63,29 +61,21 @@ class AppUpdater(private val context: Context) {
     private val updatesDir: File
         get() = File(appContext.cacheDir, "updates").apply { mkdirs() }
 
-    suspend fun checkForUpdates(token: String?) = withContext(Dispatchers.IO) {
+    suspend fun checkForUpdates() = withContext(Dispatchers.IO) {
         _state.value = UpdateState.Checking
-        val cleanToken = token?.trim()?.takeIf { it.isNotEmpty() }
 
         try {
             val latestResult = fetchReleaseJson(
-                "https://api.github.com/repos/${BuildConfig.GITHUB_REPO}/releases/latest",
-                cleanToken,
+                "https://api.github.com/repos/${BuildConfig.GITHUB_REPO}/releases/latest"
             )
             val releaseObj = when {
                 latestResult.first == 200 && latestResult.second != null -> JSONObject(latestResult.second!!)
-                latestResult.first == 404 || latestResult.first == 401 || latestResult.first == 403 -> {
-                    // Fallback to releases list (works if only prereleases exist, or detects private repo auth requirement).
+                latestResult.first == 404 -> {
                     val listRes = fetchReleaseJson(
-                        "https://api.github.com/repos/${BuildConfig.GITHUB_REPO}/releases?per_page=5",
-                        cleanToken,
+                        "https://api.github.com/repos/${BuildConfig.GITHUB_REPO}/releases?per_page=5"
                     )
-                    if (listRes.first == 401 || listRes.first == 403 || listRes.first == 404) {
-                        _state.value = UpdateState.NeedsAuthOrLocalApk
-                        return@withContext
-                    }
                     if (listRes.first != 200 || listRes.second.isNullOrBlank()) {
-                        _state.value = UpdateState.Error("Could not reach update server (HTTP ${listRes.first}).")
+                        _state.value = UpdateState.Error("Could not check releases right now (HTTP ${listRes.first}).")
                         return@withContext
                     }
                     val arr = JSONArray(listRes.second!!)
@@ -101,7 +91,7 @@ class AppUpdater(private val context: Context) {
                 }
             }
 
-            val parsed = parseRelease(releaseObj, cleanToken)
+            val parsed = parseRelease(releaseObj)
             if (parsed == null) {
                 _state.value = UpdateState.Error("No compatible arm64-v8a APK found in the latest release.")
                 return@withContext
@@ -119,22 +109,19 @@ class AppUpdater(private val context: Context) {
             }
         } catch (t: Throwable) {
             _state.value = UpdateState.Error(
-                t.message?.takeIf { it.isNotBlank() } ?: "Network unavailable. Connect to Wi-Fi or cellular to check."
+                t.message?.takeIf { it.isNotBlank() }
+                    ?: "Internet unavailable. Connect to Wi-Fi or cellular to check updates."
             )
         }
     }
 
-    suspend fun downloadAndVerify(release: RemoteReleaseInfo, token: String?) = withContext(Dispatchers.IO) {
-        val cleanToken = token?.trim()?.takeIf { it.isNotEmpty() }
+    suspend fun downloadAndVerify(release: RemoteReleaseInfo) = withContext(Dispatchers.IO) {
         updatesDir.listFiles()?.forEach { it.delete() }
         val targetApk = File(updatesDir, release.apkName.ifBlank { "zincdrop-update.apk" })
 
         try {
-            val downloadUrl = if (cleanToken != null) release.apkApiUrl else release.apkBrowserUrl
             downloadWithRedirects(
-                urlStr = downloadUrl,
-                token = cleanToken,
-                useOctetAccept = cleanToken != null,
+                urlStr = release.apkDownloadUrl,
                 destFile = targetApk,
                 expectedTotal = release.apkSizeBytes,
             )
@@ -143,7 +130,7 @@ class AppUpdater(private val context: Context) {
             val expectedSha = release.expectedSha256?.lowercase()
             if (expectedSha != null && actualSha != expectedSha) {
                 targetApk.delete()
-                _state.value = UpdateState.Error("Downloaded update failed SHA-256 verification.")
+                _state.value = UpdateState.Error("Downloaded APK failed SHA-256 integrity check.")
                 return@withContext
             }
 
@@ -227,11 +214,7 @@ class AppUpdater(private val context: Context) {
         }.getOrDefault(false)
     }
 
-    fun reset() {
-        _state.value = UpdateState.Idle
-    }
-
-    private fun fetchReleaseJson(urlStr: String, token: String?): Pair<Int, String?> {
+    private fun fetchReleaseJson(urlStr: String): Pair<Int, String?> {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 10_000
@@ -239,9 +222,6 @@ class AppUpdater(private val context: Context) {
             setRequestProperty("Accept", "application/vnd.github+json")
             setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
             setRequestProperty("User-Agent", "ZincDrop/${BuildConfig.VERSION_NAME}")
-            if (token != null) {
-                setRequestProperty("Authorization", "Bearer $token")
-            }
         }
         return try {
             val code = conn.responseCode
@@ -256,44 +236,39 @@ class AppUpdater(private val context: Context) {
         }
     }
 
-    private fun parseRelease(obj: JSONObject, token: String?): RemoteReleaseInfo? {
+    private fun parseRelease(obj: JSONObject): RemoteReleaseInfo? {
         val tag = obj.optString("tag_name", "").ifBlank { return null }
         val notes = obj.optString("body", "").trim()
-        val htmlUrl = obj.optString("html_url", "https://github.com/${BuildConfig.GITHUB_REPO}/releases")
         val assets = obj.optJSONArray("assets") ?: return null
 
         var apkName = ""
-        var apkApiUrl = ""
         var apkBrowserUrl = ""
         var apkSize = 0L
-        var versionJsonMeta: Pair<String, String>? = null
-        var shaAssetMeta: Pair<String, String>? = null
+        var versionJsonUrl: String? = null
+        var shaSumsUrl: String? = null
 
         for (i in 0 until assets.length()) {
             val asset = assets.getJSONObject(i)
             val name = asset.optString("name", "")
-            val apiUrl = asset.optString("url", "")
             val browserUrl = asset.optString("browser_download_url", "")
             when {
                 name.endsWith(".apk") && (apkName.isEmpty() || name.contains("arm64")) -> {
                     apkName = name
-                    apkApiUrl = apiUrl
                     apkBrowserUrl = browserUrl
                     apkSize = asset.optLong("size", 0L)
                 }
-                name == "version.json" -> versionJsonMeta = apiUrl to browserUrl
-                name == "SHA256SUMS.txt" -> shaAssetMeta = apiUrl to browserUrl
+                name == "version.json" -> versionJsonUrl = browserUrl
+                name == "SHA256SUMS.txt" -> shaSumsUrl = browserUrl
             }
         }
-        if (apkName.isEmpty()) return null
+        if (apkName.isEmpty() || apkBrowserUrl.isEmpty()) return null
 
         var versionName = tag.removePrefix("v").substringBefore("-build.")
         var versionCode = extractBuildCode(tag)
         var sha256: String? = null
 
-        if (versionJsonMeta != null) {
-            val url = if (token != null) versionJsonMeta.first else versionJsonMeta.second
-            fetchSmallText(url, token)?.let { jsonStr ->
+        if (versionJsonUrl != null) {
+            fetchSmallText(versionJsonUrl)?.let { jsonStr ->
                 runCatching {
                     val vObj = JSONObject(jsonStr)
                     val vn = vObj.optString("versionName", "")
@@ -306,9 +281,8 @@ class AppUpdater(private val context: Context) {
             }
         }
 
-        if (sha256 == null && shaAssetMeta != null) {
-            val url = if (token != null) shaAssetMeta.first else shaAssetMeta.second
-            fetchSmallText(url, token)?.lineSequence()?.forEach { line ->
+        if (sha256 == null && shaSumsUrl != null) {
+            fetchSmallText(shaSumsUrl)?.lineSequence()?.forEach { line ->
                 val parts = line.trim().split(Regex("\\s+"))
                 if (parts.size >= 2 && parts[0].length == 64 && parts[1].endsWith(apkName)) {
                     sha256 = parts[0]
@@ -321,23 +295,19 @@ class AppUpdater(private val context: Context) {
             versionName = versionName,
             versionCode = versionCode,
             apkName = apkName,
-            apkApiUrl = apkApiUrl,
-            apkBrowserUrl = apkBrowserUrl,
+            apkDownloadUrl = apkBrowserUrl,
             apkSizeBytes = apkSize,
             expectedSha256 = sha256,
             releaseNotes = notes,
-            htmlUrl = htmlUrl,
         )
     }
 
-    private fun fetchSmallText(urlStr: String, token: String?): String? {
+    private fun fetchSmallText(urlStr: String): String? {
         return runCatching {
             val tmp = File.createTempFile("zd_meta", ".txt", appContext.cacheDir)
             try {
                 downloadWithRedirects(
                     urlStr = urlStr,
-                    token = token,
-                    useOctetAccept = token != null,
                     destFile = tmp,
                     expectedTotal = 0L,
                     emitProgress = false,
@@ -351,38 +321,22 @@ class AppUpdater(private val context: Context) {
 
     private fun downloadWithRedirects(
         urlStr: String,
-        token: String?,
-        useOctetAccept: Boolean,
         destFile: File,
         expectedTotal: Long,
         emitProgress: Boolean = true,
     ) {
         var currentUrl = urlStr
-        var includeAuth = token != null
         repeat(5) {
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 connectTimeout = 15_000
                 readTimeout = 30_000
                 setRequestProperty("User-Agent", "ZincDrop/${BuildConfig.VERSION_NAME}")
-                if (useOctetAccept && includeAuth) {
-                    setRequestProperty("Accept", "application/octet-stream")
-                }
-                if (includeAuth && token != null) {
-                    setRequestProperty("Authorization", "Bearer $token")
-                }
             }
             try {
                 val code = conn.responseCode
                 if (code in 300..399) {
-                    val loc = conn.getHeaderField("Location") ?: error("Redirect missing Location")
-                    val nextHost = URL(loc).host
-                    val prevHost = URL(currentUrl).host
-                    // Never send GitHub Bearer token to pre-signed AWS/CDN download hosts.
-                    if (!nextHost.equals(prevHost, ignoreCase = true)) {
-                        includeAuth = false
-                    }
-                    currentUrl = loc
+                    currentUrl = conn.getHeaderField("Location") ?: error("Redirect missing Location")
                     return@repeat
                 }
                 if (code !in 200..299) {
