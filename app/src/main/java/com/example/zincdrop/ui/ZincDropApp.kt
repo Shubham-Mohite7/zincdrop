@@ -431,15 +431,25 @@ fun ZincDropApp() {
         }
     }
 
+    fun stopHostingForSend(): Boolean {
+        val wasHosting = engineProgress.isHosting || p2pState is P2pState.GroupReady
+        if (wasHosting) {
+            engineBridge.cancel()
+            showQrSheet = false
+            activeQrPayload = null
+            activeSessionKey = null
+            p2pController.disconnect()
+        }
+        return wasHosting
+    }
+
     fun startScanFlow() {
         requirePermissions(
             title = "Scan to Connect",
             subtitle = "Camera scans the receiver's QR code, and Wi-Fi Direct joins securely in one step.",
             includeCamera = true,
         ) {
-            if (engineProgress.isHosting) {
-                engineBridge.cancel()
-            }
+            stopHostingForSend()
             showConnectChoiceSheet = false
             scannerTorch = false
             showScannerSheet = true
@@ -452,12 +462,19 @@ fun ZincDropApp() {
             subtitle = "Allow direct Wi-Fi access to discover nearby ZincDrop phones without scanning a QR code.",
             includeCamera = false,
         ) {
-            if (engineProgress.isHosting) {
-                engineBridge.cancel()
-            }
+            val stoppedGroup = stopHostingForSend()
             showConnectChoiceSheet = false
             showNearbySheet = true
-            p2pController.startNearbyDiscovery()
+            if (stoppedGroup) {
+                scope.launch {
+                    kotlinx.coroutines.delay(350L)
+                    if (showNearbySheet) {
+                        p2pController.startNearbyDiscovery()
+                    }
+                }
+            } else {
+                p2pController.startNearbyDiscovery()
+            }
         }
     }
 
