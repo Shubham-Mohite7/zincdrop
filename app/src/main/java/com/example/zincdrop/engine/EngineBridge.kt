@@ -8,12 +8,15 @@ import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import android.provider.MediaStore
+import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import com.example.zincdrop.service.TransferForegroundService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -23,27 +26,28 @@ import uniffi.zincdrop_core.AcceptedFileFd
 import uniffi.zincdrop_core.IncomingFileOffer
 import uniffi.zincdrop_core.OutgoingFileFd
 import uniffi.zincdrop_core.ReceiveConsentProvider
-import uniffi.zincdrop_core.SpeedTestResult
+import uniffi.zincdrop_core.ReceiveSession
 import uniffi.zincdrop_core.TransferListener
 import uniffi.zincdrop_core.TransferSummary
+import uniffi.zincdrop_core.ZincException
 import uniffi.zincdrop_core.cancelActiveTransfer
-import uniffi.zincdrop_core.receiveFilesWithFds
-import uniffi.zincdrop_core.runLoopbackSpeedTest
-import uniffi.zincdrop_core.runSpeedTestClient
 import uniffi.zincdrop_core.sanitizeFileName
 import uniffi.zincdrop_core.sendFilesWithFds
-import uniffi.zincdrop_core.startSpeedTestServer
 import java.io.File
+import java.security.MessageDigest
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class EngineProgress(
     val active: Boolean = false,
+    val isHosting: Boolean = false,
     val bytesTransferred: Long = 0L,
     val totalBytes: Long = 0L,
     val mbPerSec: Double = 0.0,
     val status: String = "Idle",
     val isError: Boolean = false,
+    val lastSavedItem: TransferHistoryItem? = null,
 )
 
 data class PendingOffer(
@@ -52,10 +56,14 @@ data class PendingOffer(
 )
 
 /**
- * Connects Kotlin UI and Android file descriptors (detachFd) to the Rust transfer engine.
+ * Connects Kotlin UI, SAF file descriptors (`detachFd`), MediaStore storage,
+ * and history persistence to the Rust transfer engine.
  * File bytes never cross the Kotlin/Rust boundary.
  */
-class EngineBridge(private val context: Context) {
+class EngineBridge(
+    private val context: Context,
+    private val historyStore: TransferHistoryStore,
+) {
     private val _progress = MutableStateFlow(EngineProgress())
     val progress: StateFlow<EngineProgress> = _progress.asStateFlow()
 
@@ -66,6 +74,9 @@ class EngineBridge(private val context: Context) {
 
     @Volatile
     private var activeJob: Job? = null
+
+    @Volatile
+    private var activeSession: ReceiveSession? = null
 
     init {
         TransferForegroundService.onStopRequested = { cancel() }
@@ -82,324 +93,94 @@ class EngineBridge(private val context: Context) {
         return stat.availableBytes
     }
 
-    private fun makeListener(title: String, useForegroundService: Boolean): TransferListener =
-        object : TransferListener {
-            override fun onProgress(bytesTransferred: ULong, totalBytes: ULong, mbPerSec: Double) {
-                if (cancelledFlag.get()) return
-                val sent = bytesTransferred.toLong()
-                val total = totalBytes.toLong()
-                val pct = if (total > 0L) ((sent * 100L) / total).toInt().coerceIn(0, 100) else -1
-                val detail = String.format(Locale.US, "%.1f MB/s", mbPerSec)
-                _progress.value = EngineProgress(
-                    active = true,
-                    bytesTransferred = sent,
-                    totalBytes = total,
-                    mbPerSec = mbPerSec,
-                    status = detail,
-                )
-                if (useForegroundService) {
-                    TransferForegroundService.update(context, title, detail, pct)
-                }
-            }
-        }
-
-    suspend fun hostSpeedTest(
-        port: Int,
-        sessionKey: ByteArray,
-        streams: Int,
-        chunkSizeMb: Int,
-        encrypted: Boolean,
-    ): Result<SpeedTestResult> = runTracked(useForeground = true, fgTitle = "Speed Test (Receiver)") {
-        _progress.value = EngineProgress(active = true, status = "Waiting for sender on port $port...")
-        TransferForegroundService.update(context, "Speed Test (Receiver)", "Waiting on port $port")
-        val result = startSpeedTestServer(
-            bindAddr = "0.0.0.0",
-            port = port.toUShort(),
-            sessionKey = sessionKey,
-            streams = streams.toUByte(),
-            chunkSizeBytes = (chunkSizeMb * 1024 * 1024).toUInt(),
-            encrypted = encrypted,
-            listener = makeListener("Speed Test (Receiver)", useForegroundService = true),
-        )
-        _progress.value = EngineProgress(
-            active = false,
-            bytesTransferred = result.bytesTransferred.toLong(),
-            totalBytes = result.bytesTransferred.toLong(),
-            mbPerSec = result.mbPerSec,
-            status = String.format(
-                Locale.US,
-                "Done: %.1f MB/s in %d ms",
-                result.mbPerSec,
-                result.durationMs.toLong(),
-            ),
-        )
-        result
-    }
-
-    suspend fun runSpeedTest(
-        peerAddr: String,
-        port: Int,
-        sessionKey: ByteArray,
-        totalMb: Long,
-        streams: Int,
-        chunkSizeMb: Int,
-        encrypted: Boolean,
-    ): Result<SpeedTestResult> = runTracked(useForeground = true, fgTitle = "Speed Test (Sender)") {
-        val totalBytes = totalMb * 1024L * 1024L
-        _progress.value = EngineProgress(active = true, totalBytes = totalBytes, status = "Connecting to $peerAddr...")
-        TransferForegroundService.update(context, "Speed Test (Sender)", "Connecting to $peerAddr")
-        val result = runSpeedTestClient(
-            peerAddr = peerAddr,
-            port = port.toUShort(),
-            sessionKey = sessionKey,
-            totalBytes = totalBytes.toULong(),
-            streams = streams.toUByte(),
-            chunkSizeBytes = (chunkSizeMb * 1024 * 1024).toUInt(),
-            encrypted = encrypted,
-            listener = makeListener("Speed Test (Sender)", useForegroundService = true),
-        )
-        _progress.value = EngineProgress(
-            active = false,
-            bytesTransferred = result.bytesTransferred.toLong(),
-            totalBytes = result.bytesTransferred.toLong(),
-            mbPerSec = result.mbPerSec,
-            status = String.format(
-                Locale.US,
-                "Done: %.1f MB/s in %d ms",
-                result.mbPerSec,
-                result.durationMs.toLong(),
-            ),
-        )
-        result
-    }
-
-    suspend fun runLoopbackBenchmark(
-        totalMb: Long,
-        streams: Int,
-        chunkSizeMb: Int,
-        encrypted: Boolean,
-    ): Result<SpeedTestResult> = runTracked(useForeground = false, fgTitle = "") {
-        val totalBytes = totalMb * 1024L * 1024L
-        _progress.value = EngineProgress(
-            active = true,
-            totalBytes = totalBytes,
-            status = "Benchmarking $streams ${if (streams == 1) "stream" else "streams"}...",
-        )
-        val result = runLoopbackSpeedTest(
-            totalBytes = totalBytes.toULong(),
-            streams = streams.toUByte(),
-            chunkSizeBytes = (chunkSizeMb * 1024 * 1024).toUInt(),
-            encrypted = encrypted,
-            listener = makeListener("Loopback", useForegroundService = false),
-        )
-        _progress.value = EngineProgress(
-            active = false,
-            bytesTransferred = result.bytesTransferred.toLong(),
-            totalBytes = result.bytesTransferred.toLong(),
-            mbPerSec = result.mbPerSec,
-            status = String.format(
-                Locale.US,
-                "Loopback: %.1f MB/s (%d ms)",
-                result.mbPerSec,
-                result.durationMs.toLong(),
-            ),
-        )
-        result
-    }
-
-    suspend fun runLoopbackSweep(
-        totalMb: Long,
-        chunkSizeMb: Int,
-        encrypted: Boolean,
-        onStep: (StreamBenchmarkResult) -> Unit,
-    ): Result<List<StreamBenchmarkResult>> = withContext(Dispatchers.IO) {
-        cancelledFlag.set(false)
-        val results = mutableListOf<StreamBenchmarkResult>()
-        for (streamCount in listOf(1, 2, 4)) {
-            if (cancelledFlag.get()) {
-                return@withContext Result.failure(CancellationException("Stopped"))
-            }
-            val res = runLoopbackBenchmark(
-                totalMb = totalMb,
-                streams = streamCount,
-                chunkSizeMb = chunkSizeMb,
-                encrypted = encrypted,
+    private fun makeListener(
+        title: String,
+        isHosting: Boolean,
+    ): TransferListener = object : TransferListener {
+        override fun onProgress(bytesTransferred: ULong, totalBytes: ULong, mbPerSec: Double) {
+            if (cancelledFlag.get()) return
+            val sent = bytesTransferred.toLong()
+            val total = totalBytes.toLong()
+            val pct = if (total > 0L) ((sent * 100L) / total).toInt().coerceIn(0, 100) else -1
+            val detail = String.format(Locale.US, "%.1f MB/s", mbPerSec)
+            _progress.value = _progress.value.copy(
+                active = true,
+                isHosting = isHosting,
+                bytesTransferred = sent,
+                totalBytes = total,
+                mbPerSec = mbPerSec,
+                status = detail,
+                isError = false,
             )
-            res.onSuccess { speed ->
-                val item = StreamBenchmarkResult(
-                    streams = streamCount,
-                    mbPerSec = speed.mbPerSec,
-                    durationMs = speed.durationMs.toLong(),
-                    chunkSizeMb = chunkSizeMb,
-                    encrypted = encrypted,
-                )
-                results += item
-                onStep(item)
-            }.onFailure { err ->
-                return@withContext Result.failure(err)
-            }
+            TransferForegroundService.update(context, title, detail, pct)
         }
-        Result.success(results)
-    }
-
-    suspend fun runStreamSweep(
-        peerAddr: String,
-        port: Int,
-        sessionKey: ByteArray,
-        totalMb: Long,
-        chunkSizeMb: Int,
-        encrypted: Boolean,
-        onStep: (StreamBenchmarkResult) -> Unit,
-    ): Result<List<StreamBenchmarkResult>> = withContext(Dispatchers.IO) {
-        cancelledFlag.set(false)
-        val results = mutableListOf<StreamBenchmarkResult>()
-        for (streamCount in listOf(1, 2, 4)) {
-            if (cancelledFlag.get()) {
-                return@withContext Result.failure(CancellationException("Stopped"))
-            }
-            val res = runSpeedTest(
-                peerAddr = peerAddr,
-                port = port,
-                sessionKey = sessionKey,
-                totalMb = totalMb,
-                streams = streamCount,
-                chunkSizeMb = chunkSizeMb,
-                encrypted = encrypted,
-            )
-            res.onSuccess { speed ->
-                val item = StreamBenchmarkResult(
-                    streams = streamCount,
-                    mbPerSec = speed.mbPerSec,
-                    durationMs = speed.durationMs.toLong(),
-                    chunkSizeMb = chunkSizeMb,
-                    encrypted = encrypted,
-                )
-                results += item
-                onStep(item)
-            }.onFailure { err ->
-                return@withContext Result.failure(err)
-            }
-        }
-        Result.success(results)
     }
 
     suspend fun sendFiles(
         peerAddr: String,
         port: Int,
+        localBindIp: String?,
+        localBindIface: String?,
         sessionKey: ByteArray,
         files: List<Triple<Uri, String, Long>>,
         streams: Int,
         chunkSizeMb: Int,
-    ): Result<TransferSummary> = runTracked(useForeground = true, fgTitle = "Sending Files") {
-        val outgoing = files.map { (uri, name, size) ->
-            val pfd = context.contentResolver.openFileDescriptor(uri, "r")
-                ?: error("Could not open file descriptor for $name")
-            val safeName = sanitizeFileName(name)
-            OutgoingFileFd(
-                fd = pfd.detachFd(),
-                relativePath = safeName,
-                size = size.coerceAtLeast(0L).toULong(),
-            )
-        }
-        val total = files.sumOf { it.third.coerceAtLeast(0L) }
-        _progress.value = EngineProgress(active = true, totalBytes = total, status = "Connecting to $peerAddr...")
-        TransferForegroundService.update(context, "Sending ${files.size} file(s)", "Waiting for acceptance...")
-
-        val summary = sendFilesWithFds(
-            peerAddr = peerAddr,
-            port = port.toUShort(),
-            sessionKey = sessionKey,
-            files = outgoing,
-            streams = streams.toUByte(),
-            chunkSizeBytes = (chunkSizeMb * 1024 * 1024).toUInt(),
-            stateDir = stateDir,
-            listener = makeListener("Sending Files", useForegroundService = true),
-        )
-        _progress.value = EngineProgress(
-            active = false,
-            bytesTransferred = summary.bytesTransferred.toLong(),
-            totalBytes = summary.bytesTransferred.toLong(),
-            mbPerSec = summary.mbPerSec,
-            status = String.format(
-                Locale.US,
-                "Sent %d file(s) at %.1f MB/s · BLAKE3 verified",
-                summary.filesTransferred.toInt(),
-                summary.mbPerSec,
-            ),
-        )
-        summary
-    }
-
-    suspend fun receiveFiles(
-        port: Int,
-        sessionKey: ByteArray,
-        streams: Int,
-        chunkSizeMb: Int,
-    ): Result<TransferSummary> = runTracked(useForeground = true, fgTitle = "Receiving Files") {
-        _progress.value = EngineProgress(active = true, status = "Listening on port $port...")
-        TransferForegroundService.update(context, "Waiting to Receive", "Port $port ready")
-
-        val stagedTargets = mutableListOf<Pair<File, String>>()
-
-        val consent = object : ReceiveConsentProvider {
-            override fun requestAccept(files: List<IncomingFileOffer>): List<AcceptedFileFd> {
-                val decision = CompletableDeferred<Boolean>()
-                _pendingOffer.value = PendingOffer(files = files, decision = decision)
-                val accepted = runBlocking { decision.await() }
-                _pendingOffer.value = null
-                if (!accepted) return emptyList()
-
-                // Stage to real POSIX files in cacheDir so seek + read + BLAKE3 + resume
-                // work 100% reliably on every Android 10-17 device before publishing to Downloads.
-                val dir = File(stagingDir, System.currentTimeMillis().toString()).apply { mkdirs() }
-                return files.mapNotNull { offer ->
-                    val safeRel = runCatching { sanitizeFileName(offer.relativePath) }.getOrNull()
-                        ?: return@mapNotNull null
-                    val leaf = safeRel.substringAfterLast('/')
-                    val stageFile = File(dir, "${offer.fileIndex}_$leaf")
-                    val pfd = runCatching {
-                        ParcelFileDescriptor.open(
-                            stageFile,
-                            ParcelFileDescriptor.MODE_READ_WRITE or
-                                ParcelFileDescriptor.MODE_CREATE or
-                                ParcelFileDescriptor.MODE_TRUNCATE,
-                        )
-                    }.getOrNull() ?: return@mapNotNull null
-                    synchronized(stagedTargets) {
-                        stagedTargets += stageFile to safeRel
-                    }
-                    AcceptedFileFd(fileIndex = offer.fileIndex, fd = pfd.detachFd())
-                }
-            }
-        }
-
+    ): Result<TransferSummary> = withContext(Dispatchers.IO) {
+        cancelledFlag.set(false)
+        TransferForegroundService.update(context, "Sending ${files.size} file(s)", "Connecting...")
         try {
-            val summary = receiveFilesWithFds(
-                bindAddr = "0.0.0.0",
-                port = port.toUShort(),
-                sessionKey = sessionKey,
-                freeSpaceBytes = availableBytes().toULong(),
-                streams = streams.toUByte(),
-                chunkSizeBytes = (chunkSizeMb * 1024 * 1024).toUInt(),
-                stateDir = stateDir,
-                consent = consent,
-                listener = makeListener("Receiving Files", useForegroundService = true),
-            )
+            val summary = coroutineScope {
+                activeJob = coroutineContext[Job]
+                val outgoing = files.map { (uri, name, size) ->
+                    val pfd = context.contentResolver.openFileDescriptor(uri, "r")
+                        ?: error("Could not open $name")
+                    val safeName = sanitizeFileName(name)
+                    OutgoingFileFd(
+                        fd = pfd.detachFd(),
+                        relativePath = safeName,
+                        size = size.coerceAtLeast(0L).toULong(),
+                    )
+                }
+                val total = files.sumOf { it.third.coerceAtLeast(0L) }
+                _progress.value = EngineProgress(
+                    active = true,
+                    totalBytes = total,
+                    status = "Waiting for receiver to accept...",
+                )
+                TransferForegroundService.update(
+                    context,
+                    "Sending ${files.size} file(s)",
+                    "Waiting for receiver to accept...",
+                )
 
-            _progress.value = EngineProgress(
-                active = true,
-                bytesTransferred = summary.bytesTransferred.toLong(),
+                sendFilesWithFds(
+                    peerAddr = peerAddr,
+                    port = port.toUShort(),
+                    localBindIp = localBindIp,
+                    localBindIface = localBindIface,
+                    sessionKey = sessionKey,
+                    files = outgoing,
+                    streams = streams.toUByte(),
+                    chunkSizeBytes = (chunkSizeMb * 1024 * 1024).toUInt(),
+                    stateDir = stateDir,
+                    listener = makeListener("Sending Files", isHosting = false),
+                )
+            }
+
+            val first = files.firstOrNull()
+            val primaryName = first?.second?.substringAfterLast('/') ?: "Transfer"
+            val item = TransferHistoryItem(
+                id = UUID.randomUUID().toString(),
+                timestampMs = System.currentTimeMillis(),
+                direction = TransferDirection.SENT,
+                primaryName = primaryName,
+                fileCount = summary.filesTransferred.toInt().coerceAtLeast(1),
                 totalBytes = summary.bytesTransferred.toLong(),
                 mbPerSec = summary.mbPerSec,
-                status = "Saving to Downloads/ZincDrop...",
+                contentUri = first?.first?.toString(),
+                mimeType = guessMimeType(primaryName),
             )
-
-            val targets = synchronized(stagedTargets) { stagedTargets.toList() }
-            for ((stageFile, relPath) in targets) {
-                publishToDownloads(stageFile, relPath)
-                stageFile.delete()
-            }
-            targets.firstOrNull()?.first?.parentFile?.delete()
+            historyStore.addRecord(item)
 
             _progress.value = EngineProgress(
                 active = false,
@@ -408,26 +189,233 @@ class EngineBridge(private val context: Context) {
                 mbPerSec = summary.mbPerSec,
                 status = String.format(
                     Locale.US,
-                    "Saved %d file(s) at %.1f MB/s · BLAKE3 verified",
+                    "Sent %d file(s) · %.1f MB/s",
                     summary.filesTransferred.toInt(),
                     summary.mbPerSec,
                 ),
+                lastSavedItem = item,
             )
-            summary
+            Result.success(summary)
         } catch (t: Throwable) {
-            _pendingOffer.value = null
-            synchronized(stagedTargets) {
-                stagedTargets.forEach { (f, _) -> f.delete() }
-                stagedTargets.firstOrNull()?.first?.parentFile?.delete()
-            }
-            throw t
+            val wasCancelled = isCancellation(t)
+            _progress.value = EngineProgress(
+                active = false,
+                status = if (wasCancelled) "Stopped" else formatFriendlyError(t),
+                isError = !wasCancelled,
+            )
+            Result.failure(t)
+        } finally {
+            activeJob = null
+            TransferForegroundService.stop(context)
         }
     }
 
-    private fun publishToDownloads(stageFile: File, relativePath: String) {
-        if (!stageFile.exists()) return
+    /**
+     * Keeps a single TCP listener bound on [port] and stays in a continuous accept loop
+     * so the receiver remains online across unlimited back-to-back transfers until stopped.
+     */
+    suspend fun hostReceivingSession(
+        port: Int,
+        sessionKey: ByteArray,
+        streams: Int,
+        chunkSizeMb: Int,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        cancelledFlag.set(false)
+        _progress.value = EngineProgress(
+            active = false,
+            isHosting = true,
+            status = "Waiting for sender...",
+        )
+        TransferForegroundService.update(context, "Ready to Receive", "Waiting for sender...")
+
+        val session = try {
+            ReceiveSession.bind("0.0.0.0", port.toUShort())
+        } catch (t: Throwable) {
+            _progress.value = EngineProgress(
+                active = false,
+                isHosting = false,
+                status = formatFriendlyError(t),
+                isError = true,
+            )
+            TransferForegroundService.stop(context)
+            return@withContext Result.failure(t)
+        }
+
+        activeSession = session
+        try {
+            coroutineScope {
+                activeJob = coroutineContext[Job]
+                while (!cancelledFlag.get()) {
+                    val stagedTargets = mutableListOf<Pair<File, String>>()
+                    var batchDir: File? = null
+
+                    val consent = object : ReceiveConsentProvider {
+                        override fun requestAccept(files: List<IncomingFileOffer>): List<AcceptedFileFd> {
+                            val decision = CompletableDeferred<Boolean>()
+                            _pendingOffer.value = PendingOffer(files = files, decision = decision)
+                            val accepted = runBlocking { decision.await() }
+                            _pendingOffer.value = null
+                            if (!accepted) return emptyList()
+
+                            val tag = manifestTag(files, chunkSizeMb * 1024 * 1024)
+                            val dir = File(stagingDir, "tx_$tag").apply { mkdirs() }
+                            batchDir = dir
+
+                            return files.mapNotNull { offer ->
+                                val safeRel = runCatching { sanitizeFileName(offer.relativePath) }.getOrNull()
+                                    ?: return@mapNotNull null
+                                val leaf = safeRel.substringAfterLast('/')
+                                val stageFile = File(dir, "${offer.fileIndex}_$leaf")
+                                val pfd = runCatching {
+                                    ParcelFileDescriptor.open(
+                                        stageFile,
+                                        ParcelFileDescriptor.MODE_READ_WRITE or
+                                            ParcelFileDescriptor.MODE_CREATE,
+                                    )
+                                }.getOrNull() ?: return@mapNotNull null
+                                synchronized(stagedTargets) {
+                                    stagedTargets += stageFile to safeRel
+                                }
+                                AcceptedFileFd(fileIndex = offer.fileIndex, fd = pfd.detachFd())
+                            }
+                        }
+                    }
+
+                    try {
+                        val summary = session.acceptNext(
+                            sessionKey = sessionKey,
+                            freeSpaceBytes = availableBytes().toULong(),
+                            streams = streams.toUByte(),
+                            chunkSizeBytes = (chunkSizeMb * 1024 * 1024).toUInt(),
+                            stateDir = stateDir,
+                            consent = consent,
+                            listener = makeListener("Receiving Files", isHosting = true),
+                        )
+
+                        _progress.value = _progress.value.copy(
+                            active = true,
+                            isHosting = true,
+                            bytesTransferred = summary.bytesTransferred.toLong(),
+                            totalBytes = summary.bytesTransferred.toLong(),
+                            mbPerSec = summary.mbPerSec,
+                            status = "Saving to Downloads/ZincDrop...",
+                        )
+
+                        val targets = synchronized(stagedTargets) { stagedTargets.toList() }
+                        var firstUri: Uri? = null
+                        var firstName = "File"
+                        for ((idx, pair) in targets.withIndex()) {
+                            val (stageFile, relPath) = pair
+                            val savedUri = publishToDownloads(stageFile, relPath)
+                            if (idx == 0) {
+                                firstUri = savedUri
+                                firstName = relPath.substringAfterLast('/')
+                            }
+                            stageFile.delete()
+                        }
+                        batchDir?.deleteRecursively()
+
+                        val historyItem = TransferHistoryItem(
+                            id = UUID.randomUUID().toString(),
+                            timestampMs = System.currentTimeMillis(),
+                            direction = TransferDirection.RECEIVED,
+                            primaryName = firstName,
+                            fileCount = summary.filesTransferred.toInt().coerceAtLeast(1),
+                            totalBytes = summary.bytesTransferred.toLong(),
+                            mbPerSec = summary.mbPerSec,
+                            contentUri = firstUri?.toString(),
+                            mimeType = guessMimeType(firstName),
+                        )
+                        historyStore.addRecord(historyItem)
+
+                        val doneText = String.format(
+                            Locale.US,
+                            "Saved %d file(s) · %.1f MB/s · Ready for next",
+                            summary.filesTransferred.toInt(),
+                            summary.mbPerSec,
+                        )
+                        _progress.value = EngineProgress(
+                            active = false,
+                            isHosting = true,
+                            bytesTransferred = summary.bytesTransferred.toLong(),
+                            totalBytes = summary.bytesTransferred.toLong(),
+                            mbPerSec = summary.mbPerSec,
+                            status = doneText,
+                            lastSavedItem = historyItem,
+                        )
+                        TransferForegroundService.update(
+                            context,
+                            "Ready to Receive",
+                            "Saved $firstName · Waiting for next",
+                        )
+                    } catch (t: Throwable) {
+                        _pendingOffer.value = null
+                        if (isCancellation(t)) {
+                            batchDir?.deleteRecursively()
+                            throw t
+                        }
+                        if (t is ZincException.Rejected) {
+                            batchDir?.deleteRecursively()
+                            _progress.value = EngineProgress(
+                                active = false,
+                                isHosting = true,
+                                status = "Declined · Ready for next transfer",
+                                lastSavedItem = _progress.value.lastSavedItem,
+                            )
+                            TransferForegroundService.update(context, "Ready to Receive", "Waiting for sender...")
+                            continue
+                        }
+
+                        // Leave staged chunks intact on network interruption so resume can reuse them;
+                        // surface a clear error and automatically keep listening for retry!
+                        _progress.value = EngineProgress(
+                            active = false,
+                            isHosting = true,
+                            status = "${formatFriendlyError(t)} Still listening for retry.",
+                            isError = true,
+                            lastSavedItem = _progress.value.lastSavedItem,
+                        )
+                        TransferForegroundService.update(context, "Ready to Receive", "Waiting for sender...")
+                        delay(350L)
+                    }
+                }
+            }
+            Result.success(Unit)
+        } catch (t: Throwable) {
+            val wasCancelled = isCancellation(t)
+            _progress.value = EngineProgress(
+                active = false,
+                isHosting = false,
+                status = if (wasCancelled) "Hosting stopped" else formatFriendlyError(t),
+                isError = !wasCancelled,
+                lastSavedItem = _progress.value.lastSavedItem,
+            )
+            Result.failure(t)
+        } finally {
+            _pendingOffer.value = null
+            activeJob = null
+            runCatching { session.close() }
+            if (activeSession === session) {
+                activeSession = null
+            }
+            TransferForegroundService.stop(context)
+        }
+    }
+
+    private fun manifestTag(files: List<IncomingFileOffer>, chunkSize: Int): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update(chunkSize.toString().toByteArray())
+        files.sortedBy { it.fileIndex.toLong() }.forEach { offer ->
+            md.update("${offer.fileIndex}:${offer.relativePath}:${offer.size};".toByteArray())
+        }
+        return md.digest().take(8).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun publishToDownloads(stageFile: File, relativePath: String): Uri? {
+        if (!stageFile.exists()) return null
         val fileName = relativePath.substringAfterLast('/')
         val subDir = relativePath.substringBeforeLast('/', "").trim('/')
+        val mime = guessMimeType(fileName)
         val relDir = if (subDir.isEmpty()) {
             "${Environment.DIRECTORY_DOWNLOADS}/ZincDrop"
         } else {
@@ -438,55 +426,75 @@ class EngineBridge(private val context: Context) {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
                 put(MediaStore.MediaColumns.RELATIVE_PATH, relDir)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
-            val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: return
-            context.contentResolver.openOutputStream(uri)?.use { out ->
-                stageFile.inputStream().use { input ->
-                    input.copyTo(out, bufferSize = 256 * 1024)
-                }
+            val uri = runCatching {
+                context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            }.getOrNull()
+            if (uri != null) {
+                val copied = runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        stageFile.inputStream().use { input ->
+                            input.copyTo(out, bufferSize = 256 * 1024)
+                        }
+                    } ?: error("Null output stream")
+                    val doneValues = ContentValues().apply {
+                        put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    }
+                    context.contentResolver.update(uri, doneValues, null, null)
+                }.isSuccess
+                if (copied) return uri
             }
-            val doneValues = ContentValues().apply {
-                put(MediaStore.MediaColumns.IS_PENDING, 0)
-            }
-            context.contentResolver.update(uri, doneValues, null, null)
-        } else {
-            val destDir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                if (subDir.isEmpty()) "ZincDrop" else "ZincDrop/$subDir",
-            ).apply { mkdirs() }
-            stageFile.copyTo(File(destDir, fileName), overwrite = true)
         }
+
+        // Safe fallback if MediaStore rejects an unusual filename or legacy API < 29 is used.
+        val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+        val destDir = File(baseDir, if (subDir.isEmpty()) "ZincDrop" else "ZincDrop/$subDir").apply {
+            mkdirs()
+        }
+        val destFile = File(destDir, fileName)
+        stageFile.copyTo(destFile, overwrite = true)
+        return runCatching {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", destFile)
+        }.getOrNull() ?: Uri.fromFile(destFile)
     }
 
-    private suspend inline fun <T> runTracked(
-        useForeground: Boolean,
-        fgTitle: String,
-        crossinline block: suspend () -> T,
-    ): Result<T> = withContext(Dispatchers.IO) {
-        cancelledFlag.set(false)
-        try {
-            val value = coroutineScope {
-                activeJob = coroutineContext[Job]
-                block()
-            }
-            Result.success(value)
-        } catch (t: Throwable) {
-            val wasCancelled = cancelledFlag.get() ||
-                t is CancellationException ||
-                t.message?.contains("cancel", ignoreCase = true) == true
-            _progress.value = EngineProgress(
-                active = false,
-                status = if (wasCancelled) "Stopped" else (t.message ?: "Failed"),
-                isError = !wasCancelled,
-            )
-            Result.failure(t)
-        } finally {
-            activeJob = null
-            if (useForeground) {
-                TransferForegroundService.stop(context)
-            }
+    private fun guessMimeType(name: String): String {
+        val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
+        if (ext.isEmpty()) return "application/octet-stream"
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+    }
+
+    private fun isCancellation(t: Throwable): Boolean {
+        return cancelledFlag.get() ||
+            t is CancellationException ||
+            t is ZincException.Cancelled ||
+            t.message?.contains("cancel", ignoreCase = true) == true
+    }
+
+    private fun formatFriendlyError(t: Throwable): String {
+        val raw = t.message.orEmpty()
+        return when {
+            t is ZincException.Rejected || raw.contains("reject", ignoreCase = true) ->
+                "Receiver declined the transfer."
+            t is ZincException.InsufficientSpace ->
+                "Not enough free storage space on receiver."
+            t is ZincException.HashMismatch ->
+                "File verification failed. Please retry sending."
+            raw.contains("timed out", ignoreCase = true) ->
+                "Could not reach the other phone. Keep Wi-Fi on and phones close, then retry."
+            raw.contains("refused", ignoreCase = true) ->
+                "Receiver is not listening yet. Tap Receive on the other phone first."
+            raw.contains("unreachable", ignoreCase = true) ||
+                raw.contains("no route", ignoreCase = true) ->
+                "Direct Wi-Fi link unavailable. Re-scan the receiver's QR code."
+            raw.contains("eof", ignoreCase = true) ||
+                raw.contains("reset", ignoreCase = true) ||
+                raw.contains("broken pipe", ignoreCase = true) ->
+                "Connection interrupted mid-transfer. Keep phones awake and close together."
+            raw.isBlank() -> "Transfer could not finish. Please retry."
+            else -> raw.replaceFirstChar { it.uppercase() }
         }
     }
 
@@ -494,35 +502,11 @@ class EngineBridge(private val context: Context) {
         _pendingOffer.value?.decision?.complete(accept)
     }
 
-    suspend fun sendToMany(
-        peers: List<PeerTarget>,
-        files: List<Triple<Uri, String, Long>>,
-        streams: Int,
-        chunkSizeMb: Int,
-        onPeerStatus: (peerId: String, status: String) -> Unit,
-    ) {
-        for (peer in peers) {
-            if (cancelledFlag.get()) break
-            onPeerStatus(peer.id, "Sending...")
-            val result = sendFiles(
-                peerAddr = peer.ip,
-                port = peer.port,
-                sessionKey = peer.sessionKey,
-                files = files,
-                streams = streams,
-                chunkSizeMb = chunkSizeMb,
-            )
-            result.onSuccess { summary ->
-                onPeerStatus(peer.id, String.format(Locale.US, "Done (%.1f MB/s)", summary.mbPerSec))
-            }.onFailure { err ->
-                onPeerStatus(peer.id, err.message ?: "Failed")
-            }
-        }
-    }
-
     suspend fun syncFolder(
         peerAddr: String,
         port: Int,
+        localBindIp: String?,
+        localBindIface: String?,
         sessionKey: ByteArray,
         treeUri: Uri,
         streams: Int,
@@ -530,12 +514,18 @@ class EngineBridge(private val context: Context) {
     ): Result<TransferSummary> = withContext(Dispatchers.IO) {
         val entries = FolderTreeScanner.scan(context, treeUri)
         if (entries.isEmpty()) {
-            _progress.value = EngineProgress(active = false, status = "Selected folder is empty", isError = true)
+            _progress.value = EngineProgress(
+                active = false,
+                status = "Selected folder is empty",
+                isError = true,
+            )
             return@withContext Result.failure(IllegalStateException("Selected folder is empty"))
         }
         sendFiles(
             peerAddr = peerAddr,
             port = port,
+            localBindIp = localBindIp,
+            localBindIface = localBindIface,
             sessionKey = sessionKey,
             files = entries.map { Triple(it.uri, it.relativePath, it.sizeBytes) },
             streams = streams,
@@ -548,15 +538,23 @@ class EngineBridge(private val context: Context) {
         cancelActiveTransfer()
         _pendingOffer.value?.decision?.complete(false)
         _pendingOffer.value = null
+        runCatching { activeSession?.close() }
+        activeSession = null
         activeJob?.cancel()
         activeJob = null
-        _progress.value = EngineProgress(active = false, status = "Stopped")
+        _progress.value = EngineProgress(active = false, isHosting = false, status = "Stopped")
         TransferForegroundService.stop(context)
     }
 
     fun clearStatus() {
         if (!_progress.value.active) {
-            _progress.value = EngineProgress()
+            _progress.value = _progress.value.copy(
+                bytesTransferred = 0L,
+                totalBytes = 0L,
+                mbPerSec = 0.0,
+                isError = false,
+                status = if (_progress.value.isHosting) "Waiting for sender..." else "Idle",
+            )
         }
     }
 }
