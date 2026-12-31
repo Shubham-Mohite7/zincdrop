@@ -94,11 +94,7 @@ jobs:
       - name: Build APK
         run: |
           chmod +x ./gradlew
-          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
-            ./gradlew assembleRelease --no-daemon --stacktrace
-          else
-            ./gradlew assembleDebug --no-daemon --stacktrace
-          fi
+          ./gradlew assembleRelease --no-daemon --stacktrace
 
       - name: Package APK and SHA-256 checksum
         id: package
@@ -112,14 +108,8 @@ jobs:
             PRERELEASE="true"
           fi
           mkdir -p dist
-          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
-            SRC_APK="app/build/outputs/apk/release/app-release.apk"
-            APK_NAME="zincdrop-${TAG}-arm64-v8a.apk"
-          else
-            SRC_APK="app/build/outputs/apk/debug/app-debug.apk"
-            APK_NAME="zincdrop-${TAG}-arm64-v8a-debug.apk"
-          fi
-          cp "${SRC_APK}" "dist/${APK_NAME}"
+          APK_NAME="zincdrop-${TAG}-arm64-v8a.apk"
+          cp "app/build/outputs/apk/release/app-release.apk" "dist/${APK_NAME}"
           (cd dist && sha256sum "${APK_NAME}" > SHA256SUMS.txt)
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
