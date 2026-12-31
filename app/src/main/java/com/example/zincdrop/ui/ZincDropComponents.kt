@@ -50,6 +50,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -57,6 +58,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -68,8 +70,8 @@ import kotlin.math.sin
 import kotlin.random.Random
 
 /**
- * Minimal ambient white-dot starfield on pure OLED black, matching SplashActivity
- * without cluttering or reducing text/card readability.
+ * Minimal ambient white-dot starfield with occasional delicate shooting stars on pure OLED black,
+ * matching SplashActivity without cluttering or reducing readability.
  */
 @Composable
 fun MinimalStarfieldBackground(modifier: Modifier = Modifier) {
@@ -82,18 +84,35 @@ fun MinimalStarfieldBackground(modifier: Modifier = Modifier) {
         val twinkleWeight: Float,
     )
 
+    data class ShootingPath(
+        val windowStart: Float,
+        val windowEnd: Float,
+        val startX: Float,
+        val startY: Float,
+        val dx: Float,
+        val dy: Float,
+    )
+
     val stars = remember {
         val rng = Random(71776L)
-        List(72) { idx ->
+        List(68) { idx ->
             StarSpec(
                 x = rng.nextFloat(),
                 y = rng.nextFloat(),
-                radiusDp = 0.55f + rng.nextFloat() * 0.95f,
-                baseAlpha = 0.14f + rng.nextFloat() * 0.44f,
+                radiusDp = 0.55f + rng.nextFloat() * 0.9f,
+                baseAlpha = 0.14f + rng.nextFloat() * 0.42f,
                 twinklePhase = rng.nextFloat() * (2f * PI.toFloat()),
-                twinkleWeight = if (idx % 3 == 0) 0.22f else 0.06f,
+                twinkleWeight = if (idx % 3 == 0) 0.2f else 0.06f,
             )
         }
+    }
+
+    val shootingPaths = remember {
+        listOf(
+            ShootingPath(0.06f, 0.12f, 0.15f, 0.12f, 0.34f, 0.17f),
+            ShootingPath(0.40f, 0.46f, 0.78f, 0.16f, -0.32f, 0.16f),
+            ShootingPath(0.74f, 0.80f, 0.24f, 0.22f, 0.30f, 0.14f),
+        )
     }
 
     val transition = rememberInfiniteTransition(label = "ambientStars")
@@ -103,18 +122,58 @@ fun MinimalStarfieldBackground(modifier: Modifier = Modifier) {
         animationSpec = infiniteRepeatable(tween(7000, easing = LinearEasing), RepeatMode.Restart),
         label = "starPhase",
     )
+    val meteorProgress by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(15000, easing = LinearEasing), RepeatMode.Restart),
+        label = "shootingStar",
+    )
 
     Canvas(modifier = modifier.fillMaxSize().background(ZincPalette.Canvas)) {
         val w = size.width
         val h = size.height
         stars.forEach { star ->
             val twinkle = sin((phase + star.twinklePhase).toDouble()).toFloat() * star.twinkleWeight
-            val alpha = (star.baseAlpha + twinkle).coerceIn(0.06f, 0.72f)
+            val alpha = (star.baseAlpha + twinkle).coerceIn(0.06f, 0.68f)
             drawCircle(
                 color = Color.White.copy(alpha = alpha),
                 radius = star.radiusDp.dp.toPx(),
                 center = Offset(star.x * w, star.y * h),
             )
+        }
+
+        for (path in shootingPaths) {
+            if (meteorProgress in path.windowStart..path.windowEnd) {
+                val u = (meteorProgress - path.windowStart) / (path.windowEnd - path.windowStart)
+                val eased = FastOutSlowInEasing.transform(u)
+                val envelope = sin(u * PI).toFloat().coerceIn(0f, 1f)
+                val head = Offset(
+                    x = (path.startX + path.dx * eased) * w,
+                    y = (path.startY + path.dy * eased) * h,
+                )
+                val tail = Offset(
+                    x = (path.startX + path.dx * (eased - 0.16f).coerceAtLeast(0f)) * w,
+                    y = (path.startY + path.dy * (eased - 0.16f).coerceAtLeast(0f)) * h,
+                )
+                if (head != tail) {
+                    drawLine(
+                        brush = Brush.linearGradient(
+                            colors = listOf(Color.Transparent, Color.White.copy(alpha = 0.55f * envelope)),
+                            start = tail,
+                            end = head,
+                        ),
+                        start = tail,
+                        end = head,
+                        strokeWidth = 1.0.dp.toPx(),
+                        cap = StrokeCap.Round,
+                    )
+                    drawCircle(
+                        color = Color.White.copy(alpha = 0.72f * envelope),
+                        radius = 1.3.dp.toPx(),
+                        center = head,
+                    )
+                }
+            }
         }
     }
 }
@@ -214,26 +273,90 @@ fun MonochromeActionButton(
         shape = CircleShape,
         border = border,
     ) {
-        Row(
-            modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 14.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            if (icon != null) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = fg,
-                    modifier = Modifier.size(18.dp),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                if (icon != null) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = fg,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                }
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = fg,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
                 )
-                Spacer(modifier = Modifier.width(8.dp))
             }
-            Text(
-                text = text,
-                style = MaterialTheme.typography.titleMedium,
-                color = fg,
-                maxLines = 1,
-            )
+        }
+    }
+}
+
+/**
+ * Centered compact monochrome pill button used for secondary quick actions.
+ */
+@Composable
+fun MonochromeSecondaryPill(
+    text: String,
+    icon: ImageVector? = null,
+    accentColor: Color = ZincPalette.LabelPrimary,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val haptic = LocalHapticFeedback.current
+    Surface(
+        modifier = modifier
+            .height(44.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .clickable {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onClick()
+            },
+        shape = RoundedCornerShape(14.dp),
+        color = ZincPalette.Surface,
+        border = BorderStroke(0.5.dp, ZincPalette.Hairline),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 12.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                if (icon != null) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(7.dp))
+                }
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = accentColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                )
+            }
         }
     }
 }

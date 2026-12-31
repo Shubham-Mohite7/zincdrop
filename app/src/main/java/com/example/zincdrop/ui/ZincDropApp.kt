@@ -366,14 +366,14 @@ fun ZincDropApp() {
             title = "Ready to Receive?",
             subtitle = "Allow direct Wi-Fi access so nearby phones can discover or scan you with no internet.",
         ) {
-            if (p2pState is P2pState.GroupReady && activeQrPayload != null && engineProgress.isHosting) {
-                showQrSheet = true
+            if (p2pState is P2pState.GroupReady || engineProgress.isHosting) {
+                // Already hosting: let the user manage Show QR or Stop cleanly without an automatic popup.
                 return@requirePermissions
             }
             val payload = PairingPayload.generateRandom()
             activeQrPayload = payload
             activeSessionKey = payload.sessionKey
-            showQrSheet = true
+            showQrSheet = false
             p2pController.createReceiverGroup(
                 payload = payload,
                 deviceName = deviceName,
@@ -1507,30 +1507,20 @@ private fun ShareScreen(
                 textAlign = TextAlign.Center,
             )
             if (p2pState is P2pState.Connected ||
-                p2pState is P2pState.GroupReady ||
                 p2pState is P2pState.Connecting ||
                 p2pState is P2pState.CreatingGroup ||
-                p2pState is P2pState.Error ||
-                engineProgress.isHosting
+                p2pState is P2pState.Error
             ) {
                 Spacer(modifier = Modifier.height(4.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    if (p2pState is P2pState.GroupReady) {
-                        TextButton(onClick = onShowQr) {
-                            Text("Show QR", color = Color.White)
-                        }
-                    }
-                    TextButton(onClick = onDisconnect) {
-                        Text(
-                            text = when {
-                                engineProgress.isHosting -> "Stop Hosting"
-                                p2pState is P2pState.Connecting || p2pState is P2pState.CreatingGroup -> "Cancel"
-                                p2pState is P2pState.Error -> "Dismiss"
-                                else -> "Disconnect"
-                            },
-                            color = if (p2pState is P2pState.Error) ZincPalette.LabelSecondary else ZincPalette.StatusRed,
-                        )
-                    }
+                TextButton(onClick = onDisconnect) {
+                    Text(
+                        text = when {
+                            p2pState is P2pState.Connecting || p2pState is P2pState.CreatingGroup -> "Cancel"
+                            p2pState is P2pState.Error -> "Dismiss"
+                            else -> "Disconnect"
+                        },
+                        color = if (p2pState is P2pState.Error) ZincPalette.LabelSecondary else ZincPalette.StatusRed,
+                    )
                 }
             }
         }
@@ -1552,66 +1542,54 @@ private fun ShareScreen(
                 onClick = onSendClick,
                 modifier = Modifier.weight(1f),
             )
+            val isReceiving = p2pState is P2pState.GroupReady || engineProgress.isHosting
             MonochromeActionButton(
-                text = if (p2pState is P2pState.GroupReady && engineProgress.isHosting) "Show QR" else "Receive",
+                text = if (isReceiving) "Receiving" else "Receive",
                 icon = ZincIcons.ArrowDown,
                 primary = false,
-                enabled = !engineProgress.active || engineProgress.isHosting,
+                enabled = !engineProgress.active && !isReceiving,
                 onClick = onReceiveClick,
                 modifier = Modifier.weight(1f),
             )
         }
 
-        // Direct 2-option connection row when not already paired
-        if (p2pState !is P2pState.Connected && p2pState !is P2pState.GroupReady) {
+        // Symmetric centered secondary options
+        if (p2pState is P2pState.GroupReady || engineProgress.isHosting) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Surface(
+                MonochromeSecondaryPill(
+                    text = "Show QR Code",
+                    icon = ZincIcons.Bolt,
+                    onClick = onShowQr,
+                    modifier = Modifier.weight(1f),
+                )
+                MonochromeSecondaryPill(
+                    text = "Stop Receiving",
+                    icon = ZincIcons.Close,
+                    accentColor = ZincPalette.StatusRed,
+                    onClick = onDisconnect,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        } else if (p2pState !is P2pState.Connected) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                MonochromeSecondaryPill(
+                    text = "Search Nearby",
+                    icon = ZincIcons.Wifi,
                     onClick = onSearchNearbyClick,
-                    shape = RoundedCornerShape(14.dp),
-                    color = ZincPalette.Surface,
-                    border = BorderStroke(0.5.dp, ZincPalette.Hairline),
                     modifier = Modifier.weight(1f),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center,
-                    ) {
-                        Icon(
-                            ZincIcons.Wifi,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Search Nearby", style = MaterialTheme.typography.labelLarge)
-                    }
-                }
-                Surface(
+                )
+                MonochromeSecondaryPill(
+                    text = "Scan QR",
+                    icon = ZincIcons.Bolt,
                     onClick = onScanQrClick,
-                    shape = RoundedCornerShape(14.dp),
-                    color = ZincPalette.Surface,
-                    border = BorderStroke(0.5.dp, ZincPalette.Hairline),
                     modifier = Modifier.weight(1f),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center,
-                    ) {
-                        Icon(
-                            ZincIcons.Bolt,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Scan QR", style = MaterialTheme.typography.labelLarge)
-                    }
-                }
+                )
             }
         }
 
