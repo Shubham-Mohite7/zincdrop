@@ -45,6 +45,7 @@ data class PairingPayload(
         const val MAGIC = "ZD1"
         const val PROTOCOL_VERSION = 1
         const val DEFAULT_PORT = 45880
+        const val SPEED_TEST_PORT = 45881
 
         fun generateRandom(port: Int = DEFAULT_PORT): PairingPayload {
             val rng = SecureRandom()

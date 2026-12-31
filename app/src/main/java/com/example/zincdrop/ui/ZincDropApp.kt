@@ -56,6 +56,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -120,6 +121,7 @@ fun ZincDropApp() {
     var deniedAnyPermission by remember { mutableStateOf(false) }
 
     var showScannerSheet by remember { mutableStateOf(false) }
+    var showQrSheet by remember { mutableStateOf(false) }
     var activeQrPayload by remember { mutableStateOf<PairingPayload?>(null) }
     var activeQrBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var activeSessionKey by remember { mutableStateOf<ByteArray?>(null) }
@@ -129,8 +131,16 @@ fun ZincDropApp() {
     var streams by remember { mutableIntStateOf(2) }
     var chunkSizeMb by remember { mutableIntStateOf(2) }
     var encrypted by remember { mutableStateOf(true) }
+    var speedLocalMode by remember { mutableStateOf(true) }
     var sweepResults by remember { mutableStateOf<List<StreamBenchmarkResult>>(emptyList()) }
     var peerTargets by remember { mutableStateOf<List<PeerTarget>>(emptyList()) }
+
+    DisposableEffect(p2pController) {
+        onDispose {
+            engineBridge.cancel()
+            p2pController.close()
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -226,6 +236,7 @@ fun ZincDropApp() {
             activeQrPayload = payload
             activeSessionKey = payload.sessionKey
             activeQrBitmap = QrCodeGenerator.generate(payload.encodeToQr())
+            showQrSheet = true
             p2pController.createReceiverGroup(payload)
             scope.launch {
                 engineBridge.receiveFiles(
@@ -337,6 +348,7 @@ fun ZincDropApp() {
                     onCancelTransfer = { engineBridge.cancel() },
                     onDisconnect = {
                         engineBridge.cancel()
+                        showQrSheet = false
                         activeQrPayload = null
                         activeQrBitmap = null
                         activeSessionKey = null
@@ -344,7 +356,7 @@ fun ZincDropApp() {
                     },
                     onShowQr = {
                         if (activeQrBitmap != null && activeQrPayload != null) {
-                            p2pController.requestConnectionInfo(activeQrPayload)
+                            showQrSheet = true
                         }
                     },
                 )
@@ -353,6 +365,8 @@ fun ZincDropApp() {
                     streams = streams,
                     chunkSizeMb = chunkSizeMb,
                     encrypted = encrypted,
+                    localMode = speedLocalMode,
+                    isRunning = engineProgress.active,
                     measuredMbps = engineProgress.mbPerSec.takeIf { it > 0.0 },
                     progress = if (engineProgress.totalBytes > 0L) {
                         (engineProgress.bytesTransferred.toFloat() / engineProgress.totalBytes.toFloat())
@@ -362,6 +376,7 @@ fun ZincDropApp() {
                     },
                     statusText = engineProgress.status,
                     sweepResults = sweepResults,
+                    onModeChange = { speedLocalMode = it },
                     onStreamsChange = { streams = it },
                     onChunkSizeChange = { chunkSizeMb = it },
                     onEncryptedChange = { encrypted = it },
@@ -375,7 +390,7 @@ fun ZincDropApp() {
                             }
                             scope.launch {
                                 engineBridge.hostSpeedTest(
-                                    port = PairingPayload.DEFAULT_PORT,
+                                    port = PairingPayload.SPEED_TEST_PORT,
                                     sessionKey = key,
                                     streams = streams,
                                     chunkSizeMb = chunkSizeMb,
@@ -385,39 +400,63 @@ fun ZincDropApp() {
                         }
                     },
                     onRunTest = {
-                        val key = activeSessionKey ?: PairingPayload.generateRandom().sessionKey.also {
-                            activeSessionKey = it
-                        }
-                        scope.launch {
-                            engineBridge.runSpeedTest(
-                                peerAddr = resolvePeerIp(p2pState),
-                                port = PairingPayload.DEFAULT_PORT,
-                                sessionKey = key,
-                                totalMb = 64L,
-                                streams = streams,
-                                chunkSizeMb = chunkSizeMb,
-                                encrypted = encrypted,
-                            )
-                        }
-                    },
-                    onRunSweep = {
-                        val key = activeSessionKey ?: PairingPayload.generateRandom().sessionKey.also {
-                            activeSessionKey = it
-                        }
-                        sweepResults = emptyList()
-                        scope.launch {
-                            engineBridge.runStreamSweep(
-                                peerAddr = resolvePeerIp(p2pState),
-                                port = PairingPayload.DEFAULT_PORT,
-                                sessionKey = key,
-                                totalMb = 32L,
-                                chunkSizeMb = chunkSizeMb,
-                                encrypted = encrypted,
-                            ) { item ->
-                                sweepResults = sweepResults + item
+                        if (speedLocalMode) {
+                            scope.launch {
+                                engineBridge.runLoopbackBenchmark(
+                                    totalMb = 64L,
+                                    streams = streams,
+                                    chunkSizeMb = chunkSizeMb,
+                                    encrypted = encrypted,
+                                )
+                            }
+                        } else {
+                            val key = activeSessionKey ?: PairingPayload.generateRandom().sessionKey.also {
+                                activeSessionKey = it
+                            }
+                            scope.launch {
+                                engineBridge.runSpeedTest(
+                                    peerAddr = resolvePeerIp(p2pState),
+                                    port = PairingPayload.SPEED_TEST_PORT,
+                                    sessionKey = key,
+                                    totalMb = 64L,
+                                    streams = streams,
+                                    chunkSizeMb = chunkSizeMb,
+                                    encrypted = encrypted,
+                                )
                             }
                         }
                     },
+                    onRunSweep = {
+                        sweepResults = emptyList()
+                        if (speedLocalMode) {
+                            scope.launch {
+                                engineBridge.runLoopbackSweep(
+                                    totalMb = 32L,
+                                    chunkSizeMb = chunkSizeMb,
+                                    encrypted = encrypted,
+                                ) { item ->
+                                    sweepResults = sweepResults + item
+                                }
+                            }
+                        } else {
+                            val key = activeSessionKey ?: PairingPayload.generateRandom().sessionKey.also {
+                                activeSessionKey = it
+                            }
+                            scope.launch {
+                                engineBridge.runStreamSweep(
+                                    peerAddr = resolvePeerIp(p2pState),
+                                    port = PairingPayload.SPEED_TEST_PORT,
+                                    sessionKey = key,
+                                    totalMb = 32L,
+                                    chunkSizeMb = chunkSizeMb,
+                                    encrypted = encrypted,
+                                ) { item ->
+                                    sweepResults = sweepResults + item
+                                }
+                            }
+                        }
+                    },
+                    onStopTest = { engineBridge.cancel() },
                 )
 
                 ZincTab.Settings -> SettingsScreen(
@@ -463,11 +502,21 @@ fun ZincDropApp() {
         )
     }
 
-    // QR hosting sheet
-    if (activeQrPayload != null && activeQrBitmap != null && p2pState is P2pState.GroupReady) {
-        val ready = p2pState as P2pState.GroupReady
+    // QR hosting sheet — opens immediately when Receive is tapped and tracks live P2P status.
+    if (showQrSheet && activeQrPayload != null) {
+        val readyPayload = (p2pState as? P2pState.GroupReady)?.payload ?: activeQrPayload!!
+        val qrBitmap = remember(readyPayload.encodeToQr()) {
+            QrCodeGenerator.generate(readyPayload.encodeToQr())
+        }
+        val statusText = when (val s = p2pState) {
+            is P2pState.CreatingGroup -> "Starting ${s.bandLabel} Wi-Fi Direct..."
+            is P2pState.GroupReady -> "${s.bandLabel} Live · ${s.groupOwnerIp}"
+            is P2pState.Error -> s.message
+            else -> "Preparing Wi-Fi Direct..."
+        }
         ModalBottomSheet(
             onDismissRequest = {
+                showQrSheet = false
                 engineBridge.cancel()
                 activeQrPayload = null
                 activeQrBitmap = null
@@ -489,9 +538,9 @@ fun ZincDropApp() {
                 Text("Ready to Receive", style = MaterialTheme.typography.headlineMedium)
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    "Scan this code from the sending phone to pair over ${ready.bandLabel}.",
+                    text = statusText,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = ZincPalette.LabelSecondary,
+                    color = if (p2pState is P2pState.Error) ZincPalette.StatusRed else ZincPalette.LabelSecondary,
                     textAlign = TextAlign.Center,
                 )
                 Spacer(modifier = Modifier.height(22.dp))
@@ -500,7 +549,7 @@ fun ZincDropApp() {
                     shape = RoundedCornerShape(22.dp),
                 ) {
                     Image(
-                        bitmap = activeQrBitmap!!.asImageBitmap(),
+                        bitmap = qrBitmap.asImageBitmap(),
                         contentDescription = "Pairing QR Code",
                         modifier = Modifier
                             .padding(16.dp)
@@ -509,22 +558,49 @@ fun ZincDropApp() {
                 }
                 Spacer(modifier = Modifier.height(14.dp))
                 Text(
-                    text = ready.payload.networkName,
+                    text = readyPayload.networkName,
                     style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
                     color = ZincPalette.LabelSecondary,
                 )
                 Spacer(modifier = Modifier.height(24.dp))
-                MonochromeActionButton(
-                    text = "Stop Hosting",
-                    primary = false,
-                    onClick = {
-                        engineBridge.cancel()
-                        activeQrPayload = null
-                        activeQrBitmap = null
-                        p2pController.disconnect()
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                if (p2pState is P2pState.Error) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        MonochromeActionButton(
+                            text = "Close",
+                            primary = false,
+                            onClick = {
+                                showQrSheet = false
+                                engineBridge.cancel()
+                                activeQrPayload = null
+                                activeQrBitmap = null
+                                p2pController.disconnect()
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        MonochromeActionButton(
+                            text = "Retry",
+                            primary = true,
+                            onClick = { p2pController.createReceiverGroup(readyPayload) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                } else {
+                    MonochromeActionButton(
+                        text = "Stop Hosting",
+                        primary = false,
+                        onClick = {
+                            showQrSheet = false
+                            engineBridge.cancel()
+                            activeQrPayload = null
+                            activeQrBitmap = null
+                            p2pController.disconnect()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         }
     }
@@ -970,16 +1046,20 @@ private fun SpeedScreen(
     streams: Int,
     chunkSizeMb: Int,
     encrypted: Boolean,
+    localMode: Boolean,
+    isRunning: Boolean,
     measuredMbps: Double?,
     progress: Float,
     statusText: String,
     sweepResults: List<StreamBenchmarkResult>,
+    onModeChange: (Boolean) -> Unit,
     onStreamsChange: (Int) -> Unit,
     onChunkSizeChange: (Int) -> Unit,
     onEncryptedChange: (Boolean) -> Unit,
     onHostReceiver: () -> Unit,
     onRunTest: () -> Unit,
     onRunSweep: () -> Unit,
+    onStopTest: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -988,6 +1068,13 @@ private fun SpeedScreen(
             .padding(horizontal = 20.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
+        MonochromeSegmentedControl(
+            options = listOf(0, 1),
+            selected = if (localMode) 0 else 1,
+            label = { if (it == 0) "Local Benchmark" else "Wi-Fi Direct Peer" },
+            onSelect = { onModeChange(it == 0) },
+        )
+
         MonochromeCard(cornerRadius = 18.dp) {
             MonochromeSpeedGauge(
                 mbPerSec = measuredMbps,
@@ -1043,30 +1130,48 @@ private fun SpeedScreen(
             }
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+        if (isRunning) {
             MonochromeActionButton(
-                text = "Host",
+                text = "Stop Benchmark",
                 primary = false,
-                onClick = onHostReceiver,
-                modifier = Modifier.weight(1f),
+                onClick = onStopTest,
+                modifier = Modifier.fillMaxWidth(),
             )
+        } else {
+            if (localMode) {
+                MonochromeActionButton(
+                    text = "Run 64 MB Benchmark",
+                    primary = true,
+                    onClick = onRunTest,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    MonochromeActionButton(
+                        text = "Host",
+                        primary = false,
+                        onClick = onHostReceiver,
+                        modifier = Modifier.weight(1f),
+                    )
+                    MonochromeActionButton(
+                        text = "Start Test",
+                        primary = true,
+                        onClick = onRunTest,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
             MonochromeActionButton(
-                text = "Start Test",
-                primary = true,
-                onClick = onRunTest,
-                modifier = Modifier.weight(1f),
+                text = "Compare 1, 2 & 4 Streams",
+                primary = false,
+                onClick = onRunSweep,
+                modifier = Modifier.fillMaxWidth(),
             )
         }
-
-        MonochromeActionButton(
-            text = "Compare 1, 2 & 4 Streams",
-            primary = false,
-            onClick = onRunSweep,
-            modifier = Modifier.fillMaxWidth(),
-        )
 
         AnimatedVisibility(visible = sweepResults.isNotEmpty()) {
             val peak = sweepResults.maxOfOrNull { it.mbPerSec }?.coerceAtLeast(1.0) ?: 1.0
