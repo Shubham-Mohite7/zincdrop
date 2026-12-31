@@ -5,12 +5,15 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
+import android.os.Handler
 import android.os.Looper
 import com.example.zincdrop.model.PairingPayload
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,10 +38,11 @@ sealed interface P2pState {
 }
 
 /**
- * Manages Wi-Fi Direct group creation (5 GHz preferred -> Auto band -> OS-managed fallback),
- * joining from a scanned QR PairingPayload, and system P2P broadcast updates.
+ * Manages Wi-Fi Direct group creation (5 GHz -> Auto -> OS-managed fallback),
+ * peer joining, connection polling, and ConnectivityManager process binding to the P2P interface
+ * so cellular/home Wi-Fi never hijacks 192.168.49.x socket routing.
  */
-class WifiDirectController(private val context: Context) {
+class WifiDirectController(context: Context) {
     private val appContext = context.applicationContext
     private val manager: WifiP2pManager? =
         appContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
@@ -46,6 +50,9 @@ class WifiDirectController(private val context: Context) {
         manager?.initialize(appContext, Looper.getMainLooper(), null)
     private val wifiManager: WifiManager? =
         appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    private val connectivityManager: ConnectivityManager? =
+        appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val _state = MutableStateFlow<P2pState>(P2pState.Idle)
     val state: StateFlow<P2pState> = _state.asStateFlow()
@@ -54,6 +61,19 @@ class WifiDirectController(private val context: Context) {
     private var activeBandLabel: String = "5 GHz"
     private var isReceiverRole: Boolean = false
     private var receiverRegistered: Boolean = false
+    private var pollAttempts: Int = 0
+
+    private val connectPollRunnable = object : Runnable {
+        override fun run() {
+            if (_state.value is P2pState.Connecting && pollAttempts < 30) {
+                pollAttempts++
+                requestConnectionInfo(activePayload, activeBandLabel)
+                mainHandler.postDelayed(this, 500L)
+            } else if (_state.value is P2pState.Connecting && pollAttempts >= 30) {
+                _state.value = P2pState.Error("Timed out joining Wi-Fi Direct group. Retry scanning.")
+            }
+        }
+    }
 
     private val p2pReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -66,6 +86,8 @@ class WifiDirectController(private val context: Context) {
                     if (p2pState != WifiP2pManager.WIFI_P2P_STATE_ENABLED &&
                         _state.value !is P2pState.Idle
                     ) {
+                        stopConnectPolling()
+                        unbindProcessNetwork()
                         _state.value = P2pState.Error("Turn on Wi-Fi to use Wi-Fi Direct.")
                     }
                 }
@@ -102,14 +124,47 @@ class WifiDirectController(private val context: Context) {
     }
 
     fun close() {
+        stopConnectPolling()
+        unbindProcessNetwork()
         if (receiverRegistered) {
             runCatching { appContext.unregisterReceiver(p2pReceiver) }
             receiverRegistered = false
         }
     }
 
-    private fun isWifiEnabled(): Boolean {
-        return wifiManager?.isWifiEnabled != false
+    private fun stopConnectPolling() {
+        mainHandler.removeCallbacks(connectPollRunnable)
+        pollAttempts = 0
+    }
+
+    private fun isWifiEnabled(): Boolean = wifiManager?.isWifiEnabled != false
+
+    /**
+     * Binds process sockets to the active p2p-* Network when cellular or regular Wi-Fi is also active,
+     * ensuring 192.168.49.x routes over Wi-Fi Direct instead of being dropped by default gateway rules.
+     */
+    @SuppressLint("MissingPermission")
+    private fun bindP2pProcessNetwork() {
+        val cm = connectivityManager ?: return
+        runCatching {
+            @Suppress("DEPRECATION")
+            val networks: Array<Network> = cm.allNetworks
+            val p2pNet = networks.firstOrNull { net ->
+                val lp = cm.getLinkProperties(net) ?: return@firstOrNull false
+                val iface = lp.interfaceName.orEmpty()
+                val hasP2pIp = lp.linkAddresses.any {
+                    it.address?.hostAddress?.startsWith("192.168.49.") == true
+                }
+                iface.startsWith("p2p") || hasP2pIp
+            }
+            if (p2pNet != null) {
+                cm.bindProcessToNetwork(p2pNet)
+            }
+        }
+    }
+
+    private fun unbindProcessNetwork() {
+        runCatching { connectivityManager?.bindProcessToNetwork(null) }
     }
 
     @SuppressLint("MissingPermission")
@@ -125,6 +180,7 @@ class WifiDirectController(private val context: Context) {
             return
         }
 
+        stopConnectPolling()
         isReceiverRole = true
         activePayload = payload
         _state.value = P2pState.CreatingGroup("5 GHz")
@@ -158,7 +214,7 @@ class WifiDirectController(private val context: Context) {
 
         val config = try {
             configBuilder.build()
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             fallbackOsManagedGroup(mgr, ch, payload)
             return
         }
@@ -172,7 +228,6 @@ class WifiDirectController(private val context: Context) {
                 if (prefer5Ghz) {
                     attemptCreateGroup(mgr, ch, payload, prefer5Ghz = false)
                 } else {
-                    // Fallback to OS-managed group creation when OEM ROM rejects custom SSIDs.
                     fallbackOsManagedGroup(mgr, ch, payload)
                 }
             }
@@ -234,6 +289,7 @@ class WifiDirectController(private val context: Context) {
             return
         }
 
+        stopConnectPolling()
         isReceiverRole = false
         activePayload = payload
         activeBandLabel = "Direct"
@@ -251,6 +307,8 @@ class WifiDirectController(private val context: Context) {
 
         mgr.connect(ch, config, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
+                pollAttempts = 0
+                mainHandler.postDelayed(connectPollRunnable, 400L)
                 requestConnectionInfo(payload, "Direct")
             }
 
@@ -261,18 +319,26 @@ class WifiDirectController(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    fun requestConnectionInfo(payload: PairingPayload? = activePayload, bandLabel: String = activeBandLabel) {
+    fun requestConnectionInfo(
+        payload: PairingPayload? = activePayload,
+        bandLabel: String = activeBandLabel,
+    ) {
         val mgr = manager ?: return
         val ch = channel ?: return
         mgr.requestConnectionInfo(ch) { info: WifiP2pInfo? ->
             val ownerIp = info?.groupOwnerAddress?.hostAddress ?: "192.168.49.1"
             if (isReceiverRole && payload != null) {
+                if (info?.groupFormed == true) {
+                    bindP2pProcessNetwork()
+                }
                 _state.value = P2pState.GroupReady(
                     payload = payload,
                     bandLabel = bandLabel,
                     groupOwnerIp = ownerIp,
                 )
             } else if (info?.groupFormed == true) {
+                stopConnectPolling()
+                bindP2pProcessNetwork()
                 _state.value = P2pState.Connected(
                     groupOwnerIp = ownerIp,
                     isGroupOwner = info.isGroupOwner,
@@ -284,6 +350,8 @@ class WifiDirectController(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     fun disconnect() {
+        stopConnectPolling()
+        unbindProcessNetwork()
         activePayload = null
         isReceiverRole = false
         val mgr = manager

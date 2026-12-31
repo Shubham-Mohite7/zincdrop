@@ -40,27 +40,18 @@ private const val LOCK = 1.3f // when the ribbons snap together
 
 @SuppressLint("CustomSplashScreen")
 class SplashActivity : Activity() {
+    private var navigated = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        @Suppress("DEPRECATION")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.setDecorFitsSystemWindows(false)
         }
-        setContentView(
-            SplashView(this) {
-                startActivity(Intent(this, MainActivity::class.java))
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    overrideActivityTransition(
-                        OVERRIDE_TRANSITION_OPEN,
-                        android.R.anim.fade_in,
-                        android.R.anim.fade_out,
-                    )
-                } else {
-                    @Suppress("DEPRECATION")
-                    overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
-                }
-                finish()
-            }
-        )
+        val splashView = SplashView(this) { proceedToMain() }.apply {
+            setOnClickListener { proceedToMain() }
+        }
+        setContentView(splashView)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.insetsController?.let { controller ->
                 controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
@@ -68,6 +59,23 @@ class SplashActivity : Activity() {
                     WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             }
         }
+    }
+
+    private fun proceedToMain() {
+        if (navigated || isFinishing) return
+        navigated = true
+        startActivity(Intent(this, MainActivity::class.java))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(
+                OVERRIDE_TRANSITION_OPEN,
+                android.R.anim.fade_in,
+                android.R.anim.fade_out,
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
+        }
+        finish()
     }
 }
 

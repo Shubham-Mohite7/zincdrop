@@ -1,11 +1,15 @@
 use crate::crypto::{Direction, StreamCipher, TAG_LEN};
 use crate::error::ZincError;
-use crate::protocol::{read_frame, validate_tuning, write_frame, FrameType};
-use crate::socket::{connect_tuned_stream, create_tuned_listener, tune_stream};
+use crate::protocol::{
+    finish_read_frame, read_frame_cancellable, read_raw_header_cancellable, validate_tuning,
+    write_frame_cancellable, FrameType,
+};
+use crate::socket::{accept_cancellable, connect_tuned_stream, create_tuned_listener};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
@@ -30,35 +34,63 @@ pub async fn run_server(
     cancel_notify: Arc<Notify>,
     on_progress: Arc<dyn Fn(u64, u64, f64) + Send + Sync>,
 ) -> Result<SpeedTestResult, ZincError> {
-    let (streams, chunk_size) = validate_tuning(streams, chunk_size_bytes)?;
+    validate_tuning(streams, chunk_size_bytes)?;
     let listener = create_tuned_listener(bind_addr)?;
+    run_server_with_listener(
+        listener,
+        session_key,
+        streams,
+        chunk_size_bytes,
+        encrypted,
+        cancel,
+        cancel_notify,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_server_with_listener(
+    listener: TcpListener,
+    session_key: Vec<u8>,
+    streams: u8,
+    chunk_size_bytes: u32,
+    encrypted: bool,
+    cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+    on_progress: Arc<dyn Fn(u64, u64, f64) + Send + Sync>,
+) -> Result<SpeedTestResult, ZincError> {
+    let (streams, chunk_size) = validate_tuning(streams, chunk_size_bytes)?;
     let total_received = Arc::new(AtomicU64::new(0));
     let start_slot: Arc<tokio::sync::Mutex<Option<Instant>>> =
         Arc::new(tokio::sync::Mutex::new(None));
-    let done_notify = Arc::new(Notify::new());
 
     let mut tasks = JoinSet::new();
-    for stream_idx in 0..streams {
-        let (mut socket, _) = tokio::select! {
-            res = listener.accept() => res?,
-            _ = cancel_notify.notified() => return Err(ZincError::Cancelled),
-        };
-        if cancel.load(Ordering::Relaxed) {
-            return Err(ZincError::Cancelled);
-        }
-        tune_stream(&socket)?;
+    for _ in 0..streams {
+        let mut socket = accept_cancellable(&listener, &cancel, &cancel_notify).await?;
         let key = session_key.clone();
         let total_received = total_received.clone();
         let start_slot = start_slot.clone();
         let cancel = cancel.clone();
+        let cancel_notify = cancel_notify.clone();
         let on_progress = on_progress.clone();
-        let done_notify = done_notify.clone();
 
         tasks.spawn(async move {
+            // Read the first raw header to determine the peer's exact stream_id.
+            // Parallel TCP connects can arrive out of order across 2 or 4 streams!
+            let first_raw =
+                read_raw_header_cancellable(&mut socket, &cancel, &cancel_notify).await?;
+            let stream_id = first_raw[1];
+            if stream_id >= streams {
+                return Err(ZincError::Protocol {
+                    reason: format!("stream_id {stream_id} exceeds configured streams {streams}"),
+                });
+            }
+
             let cipher = if encrypted {
                 Some(StreamCipher::new(
                     &key,
-                    stream_idx,
+                    stream_id,
                     Direction::SenderToReceiver,
                 )?)
             } else {
@@ -67,7 +99,7 @@ pub async fn run_server(
             let mut reply_cipher = if encrypted {
                 Some(StreamCipher::new(
                     &key,
-                    stream_idx,
+                    stream_id,
                     Direction::ReceiverToSender,
                 )?)
             } else {
@@ -78,26 +110,45 @@ pub async fn run_server(
             let mut expected_total = 0u64;
             let mut last_report = Instant::now();
 
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(ZincError::Cancelled);
+            let first_hdr = finish_read_frame(
+                &mut socket,
+                first_raw,
+                cipher.as_ref(),
+                &mut buf,
+                &cancel,
+                &cancel_notify,
+            )
+            .await?;
+            if first_hdr.frame_type != FrameType::SpeedTestStart {
+                return Err(ZincError::Protocol {
+                    reason: "expected SpeedTestStart as first frame".into(),
+                });
+            }
+            if buf.len() >= 8 {
+                expected_total = u64::from_be_bytes(buf[0..8].try_into().unwrap());
+            }
+            {
+                let mut guard = start_slot.lock().await;
+                if guard.is_none() {
+                    *guard = Some(Instant::now());
                 }
-                let header = read_frame(&mut socket, cipher.as_ref(), &mut buf).await?;
+            }
+
+            loop {
+                let header = read_frame_cancellable(
+                    &mut socket,
+                    cipher.as_ref(),
+                    &mut buf,
+                    &cancel,
+                    &cancel_notify,
+                )
+                .await?;
                 match header.frame_type {
-                    FrameType::SpeedTestStart => {
-                        if buf.len() >= 8 {
-                            expected_total = u64::from_be_bytes(buf[0..8].try_into().unwrap());
-                        }
-                        let mut guard = start_slot.lock().await;
-                        if guard.is_none() {
-                            *guard = Some(Instant::now());
-                        }
-                    }
                     FrameType::SpeedTestChunk => {
                         let received = total_received
                             .fetch_add(buf.len() as u64, Ordering::Relaxed)
                             + buf.len() as u64;
-                        if last_report.elapsed().as_millis() >= 150 {
+                        if last_report.elapsed().as_millis() >= 120 {
                             let elapsed = start_slot
                                 .lock()
                                 .await
@@ -111,15 +162,16 @@ pub async fn run_server(
                     }
                     FrameType::SpeedTestDone => {
                         let mut ack = Vec::new();
-                        write_frame(
+                        write_frame_cancellable(
                             &mut socket,
                             FrameType::SpeedTestDone,
-                            stream_idx,
+                            stream_id,
                             reply_cipher.as_mut(),
                             &mut ack,
+                            &cancel,
+                            &cancel_notify,
                         )
                         .await?;
-                        done_notify.notify_waiters();
                         break;
                     }
                     _ => {
@@ -168,6 +220,7 @@ pub async fn run_client(
     chunk_size_bytes: u32,
     encrypted: bool,
     cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
     on_progress: Arc<dyn Fn(u64, u64, f64) + Send + Sync>,
 ) -> Result<SpeedTestResult, ZincError> {
     let (streams, chunk_size) = validate_tuning(streams, chunk_size_bytes)?;
@@ -188,10 +241,11 @@ pub async fn run_client(
         let key = session_key.clone();
         let total_sent = total_sent.clone();
         let cancel = cancel.clone();
+        let cancel_notify = cancel_notify.clone();
         let on_progress = on_progress.clone();
 
         tasks.spawn(async move {
-            let mut socket = connect_tuned_stream(peer_addr).await?;
+            let mut socket = connect_tuned_stream(peer_addr, &cancel, &cancel_notify).await?;
             let mut cipher = if encrypted {
                 Some(StreamCipher::new(
                     &key,
@@ -212,12 +266,14 @@ pub async fn run_client(
             };
 
             let mut start_payload = total_bytes.to_be_bytes().to_vec();
-            write_frame(
+            write_frame_cancellable(
                 &mut socket,
                 FrameType::SpeedTestStart,
                 stream_idx,
                 cipher.as_mut(),
                 &mut start_payload,
+                &cancel,
+                &cancel_notify,
             )
             .await?;
 
@@ -231,24 +287,23 @@ pub async fn run_client(
             let mut last_report = Instant::now();
 
             while remaining > 0 {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(ZincError::Cancelled);
-                }
                 let to_send = (remaining as usize).min(chunk_size);
                 send_buf.clear();
                 send_buf.extend_from_slice(&pattern[..to_send]);
-                write_frame(
+                write_frame_cancellable(
                     &mut socket,
                     FrameType::SpeedTestChunk,
                     stream_idx,
                     cipher.as_mut(),
                     &mut send_buf,
+                    &cancel,
+                    &cancel_notify,
                 )
                 .await?;
                 remaining -= to_send as u64;
 
                 let sent = total_sent.fetch_add(to_send as u64, Ordering::Relaxed) + to_send as u64;
-                if last_report.elapsed().as_millis() >= 150 {
+                if last_report.elapsed().as_millis() >= 120 {
                     let elapsed = start.elapsed().as_secs_f64().max(0.001);
                     let mbps = (sent as f64 / 1_000_000.0) / elapsed;
                     on_progress(sent, total_bytes, mbps);
@@ -257,17 +312,26 @@ pub async fn run_client(
             }
 
             let mut done_payload = Vec::new();
-            write_frame(
+            write_frame_cancellable(
                 &mut socket,
                 FrameType::SpeedTestDone,
                 stream_idx,
                 cipher.as_mut(),
                 &mut done_payload,
+                &cancel,
+                &cancel_notify,
             )
             .await?;
 
             let mut ack_buf = Vec::with_capacity(64);
-            let ack_header = read_frame(&mut socket, reply_cipher.as_ref(), &mut ack_buf).await?;
+            let ack_header = read_frame_cancellable(
+                &mut socket,
+                reply_cipher.as_ref(),
+                &mut ack_buf,
+                &cancel,
+                &cancel_notify,
+            )
+            .await?;
             if ack_header.frame_type != FrameType::SpeedTestDone {
                 return Err(ZincError::Protocol {
                     reason: "expected SpeedTestDone acknowledgement".into(),

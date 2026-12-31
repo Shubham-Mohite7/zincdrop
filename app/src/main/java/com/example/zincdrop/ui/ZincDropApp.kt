@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -57,6 +58,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -122,6 +124,7 @@ fun ZincDropApp() {
 
     var showScannerSheet by remember { mutableStateOf(false) }
     var showQrSheet by remember { mutableStateOf(false) }
+    var pendingAutoSend by remember { mutableStateOf(false) }
     var activeQrPayload by remember { mutableStateOf<PairingPayload?>(null) }
     var activeQrBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var activeSessionKey by remember { mutableStateOf<ByteArray?>(null) }
@@ -139,6 +142,53 @@ fun ZincDropApp() {
         onDispose {
             engineBridge.cancel()
             p2pController.close()
+        }
+    }
+
+    // Auto-close the QR hosting sheet as soon as an incoming transfer offer arrives
+    // so the user immediately sees the Incoming Transfer consent sheet and live progress.
+    LaunchedEffect(pendingOffer, engineProgress.bytesTransferred) {
+        if (pendingOffer != null || engineProgress.bytesTransferred > 0L) {
+            showQrSheet = false
+        }
+    }
+
+    // Auto-send selected files as soon as Wi-Fi Direct connection settles after scanning a QR.
+    LaunchedEffect(p2pState) {
+        val state = p2pState
+        if (pendingAutoSend && state is P2pState.Connected) {
+            pendingAutoSend = false
+            val key = activeSessionKey ?: activeQrPayload?.sessionKey
+            if (key != null && selectedFiles.isNotEmpty()) {
+                engineBridge.sendFiles(
+                    peerAddr = state.groupOwnerIp,
+                    port = PairingPayload.DEFAULT_PORT,
+                    sessionKey = key,
+                    files = selectedFiles.map { Triple(it.uri, it.name, it.sizeBytes) },
+                    streams = streams,
+                    chunkSizeMb = chunkSizeMb,
+                )
+            }
+        }
+    }
+
+    BackHandler(
+        enabled = activePermissionRequest != null ||
+            showScannerSheet ||
+            showQrSheet ||
+            currentTab != ZincTab.Transfer
+    ) {
+        when {
+            activePermissionRequest != null -> activePermissionRequest = null
+            showScannerSheet -> showScannerSheet = false
+            showQrSheet -> {
+                showQrSheet = false
+                engineBridge.cancel()
+                activeQrPayload = null
+                activeQrBitmap = null
+                p2pController.disconnect()
+            }
+            currentTab != ZincTab.Transfer -> currentTab = ZincTab.Transfer
         }
     }
 
@@ -175,14 +225,11 @@ fun ZincDropApp() {
         title: String,
         subtitle: String,
         includeCamera: Boolean = false,
-        includeNotifications: Boolean = false,
         action: () -> Unit,
     ) {
         val missing = PermissionHelper.requiredPermissions().filter { spec ->
             val needed = when (spec.permission) {
                 Manifest.permission.CAMERA -> includeCamera
-                Manifest.permission.POST_NOTIFICATIONS ->
-                    includeNotifications && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 else -> spec.requiredForPairing
             }
             needed && !PermissionHelper.isGranted(context, spec.permission)
@@ -230,8 +277,12 @@ fun ZincDropApp() {
         requirePermissions(
             title = "Ready to Receive?",
             subtitle = "Allow direct Wi-Fi access so nearby phones can pair without a router or internet.",
-            includeNotifications = true,
         ) {
+            // If already hosting a live group, re-open its QR without tearing down the session.
+            if (p2pState is P2pState.GroupReady && activeQrPayload != null && engineProgress.active) {
+                showQrSheet = true
+                return@requirePermissions
+            }
             val payload = PairingPayload.generateRandom()
             activeQrPayload = payload
             activeSessionKey = payload.sessionKey
@@ -295,7 +346,7 @@ fun ZincDropApp() {
                     onClearFiles = { selectedFiles = emptyList() },
                     onSendFiles = {
                         val key = activeSessionKey ?: activeQrPayload?.sessionKey
-                        if (key != null && selectedFiles.isNotEmpty()) {
+                        if (key != null && p2pState is P2pState.Connected && selectedFiles.isNotEmpty()) {
                             scope.launch {
                                 engineBridge.sendFiles(
                                     peerAddr = resolvePeerIp(p2pState),
@@ -307,9 +358,11 @@ fun ZincDropApp() {
                                 )
                             }
                         } else {
+                            pendingAutoSend = selectedFiles.isNotEmpty()
                             startScanFlow()
                         }
                     },
+                    onDismissProgress = { engineBridge.clearStatus() },
                     onPickFolder = { folderPickerLauncher.launch(null) },
                     onSyncFolder = {
                         val key = activeSessionKey ?: activeQrPayload?.sessionKey
@@ -517,10 +570,12 @@ fun ZincDropApp() {
         ModalBottomSheet(
             onDismissRequest = {
                 showQrSheet = false
-                engineBridge.cancel()
-                activeQrPayload = null
-                activeQrBitmap = null
-                p2pController.disconnect()
+                if (pendingOffer == null && engineProgress.bytesTransferred == 0L) {
+                    engineBridge.cancel()
+                    activeQrPayload = null
+                    activeQrBitmap = null
+                    p2pController.disconnect()
+                }
             },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = ZincPalette.Surface,
@@ -640,11 +695,16 @@ fun ZincDropApp() {
                         .clip(RoundedCornerShape(22.dp))
                         .background(Color.Black),
                 ) {
-                    QrScannerView { raw ->
+                    QrScannerView(
+                        acceptQr = { PairingPayload.decodeFromQr(it) != null },
+                    ) { raw ->
                         val parsed = PairingPayload.decodeFromQr(raw)
                         if (parsed != null) {
                             showScannerSheet = false
                             activeSessionKey = parsed.sessionKey
+                            if (selectedFiles.isNotEmpty()) {
+                                pendingAutoSend = true
+                            }
                             if (peerTargets.none { it.name == parsed.networkName }) {
                                 peerTargets = peerTargets + PeerTarget(
                                     id = parsed.networkName,
@@ -806,6 +866,7 @@ private fun TransferScreen(
     onSyncFolder: () -> Unit,
     onSendToAll: () -> Unit,
     onCancelTransfer: () -> Unit,
+    onDismissProgress: () -> Unit,
     onDisconnect: () -> Unit,
     onShowQr: () -> Unit,
 ) {
@@ -898,7 +959,7 @@ private fun TransferScreen(
 
         // Live transfer progress card
         AnimatedVisibility(
-            visible = engineProgress.active || engineProgress.bytesTransferred > 0L,
+            visible = engineProgress.active || engineProgress.bytesTransferred > 0L || engineProgress.isError,
             enter = fadeIn() + expandVertically(),
             exit = fadeOut() + shrinkVertically(),
         ) {
@@ -922,11 +983,16 @@ private fun TransferScreen(
                         Text(
                             text = engineProgress.status,
                             style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+                            color = if (engineProgress.isError) ZincPalette.StatusRed else ZincPalette.LabelPrimary,
                             modifier = Modifier.weight(1f),
                         )
                         if (engineProgress.active) {
                             TextButton(onClick = onCancelTransfer) {
                                 Text("Stop", color = ZincPalette.StatusRed)
+                            }
+                        } else {
+                            TextButton(onClick = onDismissProgress) {
+                                Text("Done", color = ZincPalette.LabelSecondary)
                             }
                         }
                     }
