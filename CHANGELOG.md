@@ -4,9 +4,18 @@ All notable changes to ZincDrop are documented in this file.
 
 ## Unreleased
 
-- Switched repository to the **MIT License**.
-- Added community documentation (`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`, `SUPPORT.md`, and issue/PR templates).
-- Upgraded repository presentation with custom OLED starfield SVG hero banner and updated architecture diagrams.
+- Highlighted the native Rust transfer and crypto engine (`tokio`, `socket2`, `aws-lc-rs`, `blake3`, `uniffi`) across repository documentation and `.gitattributes` (`linguist-generated` for UniFFI bindings).
+- Added `.github/workflows/quality.yml` (`cargo fmt --check`, `cargo clippy --lib -- -D warnings`, `cargo test --lib`, and Gradle wrapper validation) plus `cargo clippy` enforcement in APK release builds.
+- Configured grouped Dependabot weekly updates (`cargo`, `gradle`, `github-actions`) and branch protection on `main`.
+- Upgraded community and security documentation (`CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `SECURITY.md`) alongside canonical MIT licensing.
+
+## v0.1.80+ (UI Polish & Automated Quality)
+
+### Changed
+- **Live Animated Wi-Fi Search Radar:** Replaced the static center circle (which previously turned solid white when receiving) with an obsidian hub, rotating radar search sweep, staggered wave ripples, and sequentially animated Wi-Fi signal waves.
+- **Context-Aware Button Highlighting:** Tapping **Receive** now highlights the active **Receiving** pill with a subtle emerald border and pulsing status dot instead of leaving **Send** bright white; tapping **Receiving** opens the QR sheet directly with a dedicated `QrCode` vector icon.
+- **Cleaner Settings & Updater:** Removed the extra `Install APK File` button from Software Update and removed bracketed build numbers from version strings.
+- **Toolchain Upgrades:** Updated Gradle wrapper (`9.9.4`), Android Gradle Plugin (`9.5.3`), Kotlin (`2.5.0`), and JNA (`5.19.1`).
 
 ## v0.1.46+ (Public Releases & OTA Era)
 
