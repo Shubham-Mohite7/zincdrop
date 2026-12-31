@@ -66,6 +66,8 @@ import androidx.compose.ui.unit.sp
 import com.example.zincdrop.ui.theme.ZincPalette
 import java.util.Locale
 import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.random.Random
 
@@ -229,6 +231,9 @@ fun MonochromeActionButton(
     icon: ImageVector? = null,
     primary: Boolean = true,
     enabled: Boolean = true,
+    activeHighlight: Boolean = false,
+    activeBorderColor: Color = ZincPalette.StatusGreen,
+    activeDotColor: Color? = null,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -244,17 +249,31 @@ fun MonochromeActionButton(
         label = "buttonScale",
     )
 
-    val bg = when {
-        !enabled -> ZincPalette.SurfaceMuted
-        primary -> ZincPalette.Accent
-        else -> ZincPalette.SurfaceElevated
+    val bg by animateColorAsState(
+        targetValue = when {
+            !enabled -> ZincPalette.SurfaceMuted
+            activeHighlight -> ZincPalette.SurfaceElevated
+            primary -> ZincPalette.Accent
+            else -> ZincPalette.SurfaceElevated
+        },
+        animationSpec = tween(200),
+        label = "buttonBg",
+    )
+    val fg by animateColorAsState(
+        targetValue = when {
+            !enabled -> ZincPalette.LabelTertiary
+            activeHighlight -> ZincPalette.LabelPrimary
+            primary -> ZincPalette.OnAccent
+            else -> ZincPalette.LabelPrimary
+        },
+        animationSpec = tween(200),
+        label = "buttonFg",
+    )
+    val border = when {
+        activeHighlight && enabled -> BorderStroke(1.2.dp, activeBorderColor.copy(alpha = 0.8f))
+        !primary -> BorderStroke(0.5.dp, ZincPalette.Hairline)
+        else -> null
     }
-    val fg = when {
-        !enabled -> ZincPalette.LabelTertiary
-        primary -> ZincPalette.OnAccent
-        else -> ZincPalette.LabelPrimary
-    }
-    val border = if (!primary) BorderStroke(0.5.dp, ZincPalette.Hairline) else null
 
     Surface(
         modifier = modifier
@@ -283,7 +302,25 @@ fun MonochromeActionButton(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
             ) {
-                if (icon != null) {
+                if (activeHighlight && activeDotColor != null) {
+                    val pulseTransition = rememberInfiniteTransition(label = "btnPulse")
+                    val dotAlpha by pulseTransition.animateFloat(
+                        initialValue = 0.45f,
+                        targetValue = 1f,
+                        animationSpec = infiniteRepeatable(
+                            tween(900, easing = FastOutSlowInEasing),
+                            RepeatMode.Reverse,
+                        ),
+                        label = "dotAlpha",
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(activeDotColor.copy(alpha = dotAlpha)),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                } else if (icon != null) {
                     Icon(
                         imageVector = icon,
                         contentDescription = null,
@@ -362,62 +399,202 @@ fun MonochromeSecondaryPill(
 }
 
 /**
- * Restrained monochrome AirDrop-style concentric radar rings (zero gradients).
+ * Modern Apple-Pro dark radar with live rotating search sweep, staggered wave ripples,
+ * and a sequentially animated Wi-Fi signal hub (stays dark-surface obsidian, never solid white).
  */
 @Composable
 fun MonochromeRadar(
     active: Boolean,
     centerIcon: ImageVector,
+    isSearching: Boolean = active,
+    isConnectedOrReady: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val transition = rememberInfiniteTransition(label = "monochromeRadar")
+    val ripplePeriodMs = if (active || isSearching) 2100 else 3200
     val p1 by transition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(2600, easing = LinearEasing), RepeatMode.Restart),
+        animationSpec = infiniteRepeatable(tween(ripplePeriodMs, easing = LinearEasing), RepeatMode.Restart),
         label = "r1",
     )
     val p2 by transition.animateFloat(
         initialValue = 0.33f,
         targetValue = 1.33f,
-        animationSpec = infiniteRepeatable(tween(2600, easing = LinearEasing), RepeatMode.Restart),
+        animationSpec = infiniteRepeatable(tween(ripplePeriodMs, easing = LinearEasing), RepeatMode.Restart),
         label = "r2",
     )
     val p3 by transition.animateFloat(
         initialValue = 0.66f,
         targetValue = 1.66f,
-        animationSpec = infiniteRepeatable(tween(2600, easing = LinearEasing), RepeatMode.Restart),
+        animationSpec = infiniteRepeatable(tween(ripplePeriodMs, easing = LinearEasing), RepeatMode.Restart),
         label = "r3",
+    )
+    val sweepAngleDeg by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            tween(if (active || isSearching) 2400 else 5600, easing = LinearEasing),
+            RepeatMode.Restart,
+        ),
+        label = "radarSweep",
+    )
+    val wifiWavePhase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            tween(if (active || isSearching) 1350 else 2300, easing = LinearEasing),
+            RepeatMode.Restart,
+        ),
+        label = "wifiWave",
+    )
+
+    val ringAccent by animateColorAsState(
+        targetValue = if (isConnectedOrReady) ZincPalette.StatusGreen else Color.White,
+        animationSpec = tween(260),
+        label = "radarAccent",
+    )
+    val hubFill by animateColorAsState(
+        targetValue = if (isConnectedOrReady) Color(0xFF132219) else ZincPalette.SurfaceElevated,
+        animationSpec = tween(260),
+        label = "hubFill",
+    )
+    val hubBorderColor by animateColorAsState(
+        targetValue = when {
+            isConnectedOrReady -> ZincPalette.StatusGreen.copy(alpha = 0.85f)
+            active || isSearching -> Color.White.copy(alpha = 0.55f)
+            else -> ZincPalette.Hairline
+        },
+        animationSpec = tween(260),
+        label = "hubBorder",
     )
 
     Box(modifier = modifier, contentAlignment = Alignment.Center) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val maxR = size.minDimension / 2f
-            val baseR = maxR * 0.34f
-            val ringAlpha = if (active) 0.28f else 0.14f
+            val hubR = 34.dp.toPx().coerceAtMost(maxR * 0.48f)
+            val span = (maxR - hubR).coerceAtLeast(8f)
+            val center = Offset(size.width / 2f, size.height / 2f)
+
+            // Static precision guide rings
+            val guideAlpha = if (active || isSearching) 0.14f else 0.08f
+            drawCircle(
+                color = ringAccent.copy(alpha = guideAlpha),
+                radius = hubR + span * 0.48f,
+                style = Stroke(width = 0.75.dp.toPx()),
+            )
+            drawCircle(
+                color = ringAccent.copy(alpha = guideAlpha * 0.85f),
+                radius = maxR - 1.5.dp.toPx(),
+                style = Stroke(width = 0.75.dp.toPx()),
+            )
+
+            // Staggered outward radar wave ripples
+            val rippleBaseAlpha = when {
+                isConnectedOrReady -> 0.42f
+                active || isSearching -> 0.34f
+                else -> 0.20f
+            }
             listOf(p1, p2, p3).forEach { raw ->
                 val p = raw % 1f
-                val radius = baseR + (maxR - baseR) * p
+                val radius = hubR + span * p
+                val alpha = (1f - p).pow(1.5f) * rippleBaseAlpha
                 drawCircle(
-                    color = Color.White.copy(alpha = (1f - p) * ringAlpha),
+                    color = ringAccent.copy(alpha = alpha),
                     radius = radius,
-                    style = Stroke(width = if (active) 1.1.dp.toPx() else 0.85.dp.toPx()),
+                    style = Stroke(width = if (active || isSearching) 1.25.dp.toPx() else 0.9.dp.toPx()),
                 )
             }
+
+            // Live rotating radar search sweep arc + leading scanner dot
+            val scanR = hubR + span * 0.72f
+            val sweepAlpha = if (active || isSearching) 0.65f else 0.24f
+            val arcTopLeft = Offset(center.x - scanR, center.y - scanR)
+            val arcSize = Size(scanR * 2f, scanR * 2f)
+            drawArc(
+                color = ringAccent.copy(alpha = sweepAlpha * 0.32f),
+                startAngle = sweepAngleDeg - 36f,
+                sweepAngle = 42f,
+                useCenter = false,
+                topLeft = arcTopLeft,
+                size = arcSize,
+                style = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round),
+            )
+            drawArc(
+                color = ringAccent.copy(alpha = sweepAlpha),
+                startAngle = sweepAngleDeg,
+                sweepAngle = 54f,
+                useCenter = false,
+                topLeft = arcTopLeft,
+                size = arcSize,
+                style = Stroke(width = 2.0.dp.toPx(), cap = StrokeCap.Round),
+            )
+            val tipRad = ((sweepAngleDeg + 54f) * PI / 180.0)
+            val tipPos = Offset(
+                x = center.x + (scanR * cos(tipRad)).toFloat(),
+                y = center.y + (scanR * sin(tipRad)).toFloat(),
+            )
+            drawCircle(
+                color = ringAccent.copy(alpha = (sweepAlpha * 1.2f).coerceAtMost(0.95f)),
+                radius = if (active || isSearching) 2.5.dp.toPx() else 1.8.dp.toPx(),
+                center = tipPos,
+            )
         }
+
+        // Sleek obsidian glass center hub with animated modern Wi-Fi graphic
         Surface(
-            modifier = Modifier.size(64.dp),
+            modifier = Modifier.size(68.dp),
             shape = CircleShape,
-            color = if (active) Color.White else ZincPalette.SurfaceElevated,
-            border = if (active) null else BorderStroke(0.5.dp, ZincPalette.Hairline),
+            color = hubFill,
+            border = BorderStroke(if (active || isSearching || isConnectedOrReady) 1.2.dp else 0.75.dp, hubBorderColor),
         ) {
             Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = centerIcon,
-                    contentDescription = null,
-                    tint = if (active) Color.Black else Color.White,
-                    modifier = Modifier.size(26.dp),
-                )
+                if (centerIcon == ZincIcons.Wifi) {
+                    Canvas(modifier = Modifier.size(34.dp)) {
+                        val cx = size.width / 2f
+                        val dotY = size.height * 0.79f
+                        val strokeW = 2.35.dp.toPx()
+                        val minWaveAlpha = if (active || isSearching) 0.28f else 0.42f
+
+                        fun stageAlpha(stage: Int): Float {
+                            val shifted = (wifiWavePhase - stage * 0.16f + 1f) % 1f
+                            val pulse = if (shifted < 0.52f) {
+                                sin((shifted / 0.52f) * PI).toFloat()
+                            } else {
+                                0f
+                            }
+                            return (minWaveAlpha + (1f - minWaveAlpha) * pulse).coerceIn(0.25f, 1f)
+                        }
+
+                        val glyphColor = if (isConnectedOrReady) ZincPalette.StatusGreen else Color.White
+                        // Bottom Wi-Fi source node
+                        drawCircle(
+                            color = glyphColor.copy(alpha = stageAlpha(0)),
+                            radius = 2.3.dp.toPx(),
+                            center = Offset(cx, dotY),
+                        )
+                        // 3 progressive upward Wi-Fi signal waves
+                        val radii = listOf(size.height * 0.26f, size.height * 0.47f, size.height * 0.68f)
+                        radii.forEachIndexed { idx, r ->
+                            drawArc(
+                                color = Color.White.copy(alpha = stageAlpha(idx + 1)),
+                                startAngle = -133f,
+                                sweepAngle = 86f,
+                                useCenter = false,
+                                topLeft = Offset(cx - r, dotY - r),
+                                size = Size(r * 2f, r * 2f),
+                                style = Stroke(width = strokeW, cap = StrokeCap.Round),
+                            )
+                        }
+                    }
+                } else {
+                    Icon(
+                        imageVector = centerIcon,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(26.dp),
+                    )
+                }
             }
         }
     }
