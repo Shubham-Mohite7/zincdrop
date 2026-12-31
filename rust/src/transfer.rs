@@ -1,4 +1,7 @@
-use crate::crypto::{Direction, StreamCipher, TAG_LEN};
+use crate::crypto::{
+    compute_pin_proof, random_challenge, verify_pin_proof, Direction, EphemeralKeyPair,
+    StreamCipher, TAG_LEN,
+};
 use crate::error::ZincError;
 use crate::protocol::{
     decode_checksums, decode_offer, decode_packed_small_files, encode_checksums, encode_offer,
@@ -131,9 +134,41 @@ pub async fn send_files_bound(
     outgoing: Vec<OutgoingFileFd>,
     streams: u8,
     chunk_size_bytes: u32,
+    state_dir: String,
+    cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+    on_progress: Arc<dyn Fn(u64, u64, f64) + Send + Sync>,
+) -> Result<TransferSummary, ZincError> {
+    send_files_with_auth(
+        peer_addr,
+        local_ip,
+        local_iface,
+        session_key,
+        outgoing,
+        streams,
+        chunk_size_bytes,
+        state_dir,
+        cancel,
+        cancel_notify,
+        None,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_files_with_auth(
+    peer_addr: SocketAddr,
+    local_ip: Option<IpAddr>,
+    local_iface: Option<String>,
+    session_key: Vec<u8>,
+    outgoing: Vec<OutgoingFileFd>,
+    streams: u8,
+    chunk_size_bytes: u32,
     _state_dir: String,
     cancel: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
+    pin_provider: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     on_progress: Arc<dyn Fn(u64, u64, f64) + Send + Sync>,
 ) -> Result<TransferSummary, ZincError> {
     let (streams, chunk_size) = validate_tuning(streams, chunk_size_bytes)?;
@@ -176,8 +211,88 @@ pub async fn send_files_bound(
         &cancel_notify,
     )
     .await?;
-    let mut tx_cipher0 = StreamCipher::new(&session_key, 0, Direction::SenderToReceiver)?;
-    let rx_cipher0 = StreamCipher::new(&session_key, 0, Direction::ReceiverToSender)?;
+
+    let mut control_buf = Vec::with_capacity(1024);
+
+    // If session_key is empty (Nearby Search without QR), run X25519 ephemeral key agreement
+    // and challenge-response PIN verification before sending the transfer offer.
+    let (effective_key, mut tx_cipher0, rx_cipher0) = if session_key.is_empty() {
+        let eph = EphemeralKeyPair::generate()?;
+        let mut init_payload = eph.public_bytes().to_vec();
+        write_frame_cancellable(
+            &mut ctrl_socket,
+            FrameType::KeyExchangeInit,
+            0,
+            None,
+            &mut init_payload,
+            &cancel,
+            &cancel_notify,
+        )
+        .await?;
+
+        let ack_hdr = read_frame_cancellable(
+            &mut ctrl_socket,
+            None,
+            &mut control_buf,
+            &cancel,
+            &cancel_notify,
+        )
+        .await?;
+        if ack_hdr.frame_type != FrameType::KeyExchangeAck || control_buf.len() < 49 {
+            return Err(ZincError::Protocol {
+                reason: "invalid KeyExchangeAck from receiver".into(),
+            });
+        }
+        let peer_pub = &control_buf[0..32];
+        let pin_required = control_buf[32] != 0;
+        let challenge: [u8; 16] = control_buf[33..49].try_into().unwrap();
+
+        let derived = eph.derive_session_key(peer_pub)?;
+        let mut tx = StreamCipher::new(&derived, 0, Direction::SenderToReceiver)?;
+        let rx = StreamCipher::new(&derived, 0, Direction::ReceiverToSender)?;
+
+        if pin_required {
+            let Some(cb) = pin_provider.clone() else {
+                return Err(ZincError::InvalidPin);
+            };
+            let entered = tokio::task::spawn_blocking(move || cb())
+                .await
+                .map_err(|e| ZincError::Io {
+                    reason: e.to_string(),
+                })?;
+            let Some(pin) = entered.filter(|s| !s.is_empty()) else {
+                return Err(ZincError::Cancelled);
+            };
+            let mut proof = compute_pin_proof(&derived, &challenge, &pin).to_vec();
+            write_frame_cancellable(
+                &mut ctrl_socket,
+                FrameType::PinVerify,
+                0,
+                Some(&mut tx),
+                &mut proof,
+                &cancel,
+                &cancel_notify,
+            )
+            .await?;
+
+            let pin_ack = read_frame_cancellable(
+                &mut ctrl_socket,
+                Some(&rx),
+                &mut control_buf,
+                &cancel,
+                &cancel_notify,
+            )
+            .await?;
+            if pin_ack.frame_type != FrameType::PinAck || control_buf.first().copied() != Some(1) {
+                return Err(ZincError::InvalidPin);
+            }
+        }
+        (derived, tx, rx)
+    } else {
+        let tx = StreamCipher::new(&session_key, 0, Direction::SenderToReceiver)?;
+        let rx = StreamCipher::new(&session_key, 0, Direction::ReceiverToSender)?;
+        (session_key, tx, rx)
+    };
 
     let mut offer_payload = encode_offer(&offers, streams, chunk_size as u32);
     write_frame_cancellable(
@@ -191,8 +306,7 @@ pub async fn send_files_bound(
     )
     .await?;
 
-    let mut control_buf = Vec::with_capacity(1024);
-    let reply = read_frame_cancellable(
+    let mut reply = read_frame_cancellable(
         &mut ctrl_socket,
         Some(&rx_cipher0),
         &mut control_buf,
@@ -200,6 +314,57 @@ pub async fn send_files_bound(
         &cancel_notify,
     )
     .await?;
+    if reply.frame_type == FrameType::PinRequired {
+        if control_buf.len() < 16 {
+            return Err(ZincError::Protocol {
+                reason: "invalid PinRequired challenge".into(),
+            });
+        }
+        let challenge: [u8; 16] = control_buf[0..16].try_into().unwrap();
+        let Some(cb) = pin_provider.clone() else {
+            return Err(ZincError::InvalidPin);
+        };
+        let entered = tokio::task::spawn_blocking(move || cb())
+            .await
+            .map_err(|e| ZincError::Io {
+                reason: e.to_string(),
+            })?;
+        let Some(pin) = entered.filter(|s| !s.is_empty()) else {
+            return Err(ZincError::Cancelled);
+        };
+        let mut proof = compute_pin_proof(&effective_key, &challenge, &pin).to_vec();
+        write_frame_cancellable(
+            &mut ctrl_socket,
+            FrameType::PinVerify,
+            0,
+            Some(&mut tx_cipher0),
+            &mut proof,
+            &cancel,
+            &cancel_notify,
+        )
+        .await?;
+
+        let pin_ack = read_frame_cancellable(
+            &mut ctrl_socket,
+            Some(&rx_cipher0),
+            &mut control_buf,
+            &cancel,
+            &cancel_notify,
+        )
+        .await?;
+        if pin_ack.frame_type != FrameType::PinAck || control_buf.first().copied() != Some(1) {
+            return Err(ZincError::InvalidPin);
+        }
+
+        reply = read_frame_cancellable(
+            &mut ctrl_socket,
+            Some(&rx_cipher0),
+            &mut control_buf,
+            &cancel,
+            &cancel_notify,
+        )
+        .await?;
+    }
     match reply.frame_type {
         FrameType::TransferAccept => {}
         FrameType::TransferReject => return Err(ZincError::Rejected),
@@ -344,7 +509,7 @@ pub async fn send_files_bound(
         // Open parallel worker sockets (streams 1..streams) while stream 0 also carries chunks.
         let mut workers = JoinSet::new();
         for stream_id in 1..streams {
-            let key = session_key.clone();
+            let key = effective_key.clone();
             let shared_rx = shared_chunk_rx.clone();
             let bytes_sent = bytes_sent.clone();
             let cancel = cancel.clone();
@@ -600,7 +765,7 @@ pub async fn receive_files_with_listener<F>(
     listener: Arc<TcpListener>,
     session_key: Vec<u8>,
     free_space_bytes: u64,
-    _streams: u8,
+    streams: u8,
     chunk_size_bytes: u32,
     state_dir: String,
     cancel: Arc<AtomicBool>,
@@ -611,26 +776,193 @@ pub async fn receive_files_with_listener<F>(
 where
     F: FnOnce(Vec<IncomingFileOffer>) -> Vec<AcceptedFileFd> + Send + 'static,
 {
+    receive_files_with_listener_auth(
+        listener,
+        session_key,
+        free_space_bytes,
+        streams,
+        chunk_size_bytes,
+        state_dir,
+        None,
+        cancel,
+        cancel_notify,
+        consent_fn,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn receive_files_with_listener_auth<F>(
+    listener: Arc<TcpListener>,
+    session_key: Vec<u8>,
+    free_space_bytes: u64,
+    _streams: u8,
+    chunk_size_bytes: u32,
+    state_dir: String,
+    required_pin: Option<String>,
+    cancel: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+    consent_fn: F,
+    on_progress: Arc<dyn Fn(u64, u64, f64) + Send + Sync>,
+) -> Result<TransferSummary, ZincError>
+where
+    F: FnOnce(Vec<IncomingFileOffer>) -> Vec<AcceptedFileFd> + Send + 'static,
+{
     let (_, chunk_size) = validate_tuning(1, chunk_size_bytes)?;
     let mut ctrl_socket = accept_cancellable(&listener, &cancel, &cancel_notify).await?;
-
-    let rx_cipher0 = StreamCipher::new(&session_key, 0, Direction::SenderToReceiver)?;
-    let mut tx_cipher0 = StreamCipher::new(&session_key, 0, Direction::ReceiverToSender)?;
-
     let mut frame_buf = Vec::with_capacity(chunk_size + 64 + TAG_LEN);
-    let offer_header = read_frame_cancellable(
-        &mut ctrl_socket,
-        Some(&rx_cipher0),
-        &mut frame_buf,
-        &cancel,
-        &cancel_notify,
-    )
-    .await?;
-    if offer_header.frame_type != FrameType::TransferOffer {
-        return Err(ZincError::Protocol {
-            reason: "expected TransferOffer frame".into(),
-        });
-    }
+
+    let active_pin = required_pin.filter(|p| !p.is_empty());
+    let first_raw = read_raw_header_cancellable(&mut ctrl_socket, &cancel, &cancel_notify).await?;
+
+    let (effective_key, rx_cipher0, mut tx_cipher0) =
+        if first_raw[0] == FrameType::KeyExchangeInit as u8 {
+            finish_read_frame(
+                &mut ctrl_socket,
+                first_raw,
+                None,
+                &mut frame_buf,
+                &cancel,
+                &cancel_notify,
+            )
+            .await?;
+            let eph = EphemeralKeyPair::generate()?;
+            let pub_bytes = *eph.public_bytes();
+            let derived = eph.derive_session_key(&frame_buf)?;
+            let challenge = random_challenge()?;
+            let pin_flag = if active_pin.is_some() { 1u8 } else { 0u8 };
+
+            let mut ack_payload = Vec::with_capacity(49);
+            ack_payload.extend_from_slice(&pub_bytes);
+            ack_payload.push(pin_flag);
+            ack_payload.extend_from_slice(&challenge);
+            write_frame_cancellable(
+                &mut ctrl_socket,
+                FrameType::KeyExchangeAck,
+                0,
+                None,
+                &mut ack_payload,
+                &cancel,
+                &cancel_notify,
+            )
+            .await?;
+
+            let rx = StreamCipher::new(&derived, 0, Direction::SenderToReceiver)?;
+            let mut tx = StreamCipher::new(&derived, 0, Direction::ReceiverToSender)?;
+
+            if let Some(expected) = active_pin.as_deref() {
+                let pin_hdr = read_frame_cancellable(
+                    &mut ctrl_socket,
+                    Some(&rx),
+                    &mut frame_buf,
+                    &cancel,
+                    &cancel_notify,
+                )
+                .await?;
+                if pin_hdr.frame_type != FrameType::PinVerify {
+                    return Err(ZincError::Protocol {
+                        reason: "expected PinVerify frame".into(),
+                    });
+                }
+                let ok = verify_pin_proof(&derived, &challenge, expected, &frame_buf);
+                let mut pin_ack = vec![if ok { 1u8 } else { 0u8 }];
+                write_frame_cancellable(
+                    &mut ctrl_socket,
+                    FrameType::PinAck,
+                    0,
+                    Some(&mut tx),
+                    &mut pin_ack,
+                    &cancel,
+                    &cancel_notify,
+                )
+                .await?;
+                if !ok {
+                    return Err(ZincError::InvalidPin);
+                }
+            }
+
+            let offer_hdr = read_frame_cancellable(
+                &mut ctrl_socket,
+                Some(&rx),
+                &mut frame_buf,
+                &cancel,
+                &cancel_notify,
+            )
+            .await?;
+            if offer_hdr.frame_type != FrameType::TransferOffer {
+                return Err(ZincError::Protocol {
+                    reason: "expected TransferOffer after key exchange".into(),
+                });
+            }
+            (derived, rx, tx)
+        } else {
+            let rx = StreamCipher::new(&session_key, 0, Direction::SenderToReceiver)?;
+            let mut tx = StreamCipher::new(&session_key, 0, Direction::ReceiverToSender)?;
+            let offer_header = finish_read_frame(
+                &mut ctrl_socket,
+                first_raw,
+                Some(&rx),
+                &mut frame_buf,
+                &cancel,
+                &cancel_notify,
+            )
+            .await?;
+            if offer_header.frame_type != FrameType::TransferOffer {
+                return Err(ZincError::Protocol {
+                    reason: "expected TransferOffer frame".into(),
+                });
+            }
+
+            // Keep decoded offer bytes untouched across PIN challenge.
+            if let Some(expected) = active_pin.as_deref() {
+                let offer_snapshot = frame_buf.clone();
+                let challenge = random_challenge()?;
+                let mut req_payload = challenge.to_vec();
+                write_frame_cancellable(
+                    &mut ctrl_socket,
+                    FrameType::PinRequired,
+                    0,
+                    Some(&mut tx),
+                    &mut req_payload,
+                    &cancel,
+                    &cancel_notify,
+                )
+                .await?;
+
+                let pin_hdr = read_frame_cancellable(
+                    &mut ctrl_socket,
+                    Some(&rx),
+                    &mut frame_buf,
+                    &cancel,
+                    &cancel_notify,
+                )
+                .await?;
+                if pin_hdr.frame_type != FrameType::PinVerify {
+                    return Err(ZincError::Protocol {
+                        reason: "expected PinVerify frame".into(),
+                    });
+                }
+                let ok = verify_pin_proof(&session_key, &challenge, expected, &frame_buf);
+                let mut pin_ack = vec![if ok { 1u8 } else { 0u8 }];
+                write_frame_cancellable(
+                    &mut ctrl_socket,
+                    FrameType::PinAck,
+                    0,
+                    Some(&mut tx),
+                    &mut pin_ack,
+                    &cancel,
+                    &cancel_notify,
+                )
+                .await?;
+                if !ok {
+                    return Err(ZincError::InvalidPin);
+                }
+                frame_buf = offer_snapshot;
+            }
+
+            (session_key, rx, tx)
+        };
 
     let (offer_streams, offer_chunk_size, entries) = decode_offer(&frame_buf)?;
     let total_bytes: u64 = entries
@@ -756,7 +1088,7 @@ where
     let worker_tasks = Arc::new(Mutex::new(JoinSet::<Result<(), ZincError>>::new()));
     if has_large_files && offer_streams > 1 {
         let listener_w = listener.clone();
-        let key_w = session_key.clone();
+        let key_w = effective_key.clone();
         let disk_tx_w = disk_tx.clone();
         let bytes_received_w = bytes_received.clone();
         let cancel_w = cancel.clone();

@@ -45,6 +45,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -81,7 +82,12 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -92,6 +98,7 @@ import com.example.zincdrop.engine.TransferDirection
 import com.example.zincdrop.engine.TransferHistoryItem
 import com.example.zincdrop.engine.TransferHistoryStore
 import com.example.zincdrop.model.PairingPayload
+import com.example.zincdrop.p2p.NearbyPeer
 import com.example.zincdrop.p2p.P2pState
 import com.example.zincdrop.p2p.WifiDirectController
 import com.example.zincdrop.permissions.PermissionHelper
@@ -124,11 +131,16 @@ fun ZincDropApp() {
     val engineBridge = remember { EngineBridge(context, historyStore) }
 
     val p2pState by p2pController.state.collectAsState()
+    val nearbyPeers by p2pController.nearbyPeers.collectAsState()
+    val isDiscovering by p2pController.isDiscovering.collectAsState()
     val engineProgress by engineBridge.progress.collectAsState()
     val pendingOffer by engineBridge.pendingOffer.collectAsState()
+    val pendingPinRequest by engineBridge.pendingPinRequest.collectAsState()
     val historyItems by historyStore.history.collectAsState()
     val deviceName by historyStore.deviceName.collectAsState()
     val turboMode by historyStore.turboMode.collectAsState()
+    val pinEnabled by historyStore.pinEnabled.collectAsState()
+    val securityPin by historyStore.securityPin.collectAsState()
 
     val streams = if (turboMode) 2 else 1
     val chunkSizeMb = if (turboMode) 2 else 1
@@ -139,13 +151,19 @@ fun ZincDropApp() {
     var deniedAnyPermission by remember { mutableStateOf(false) }
 
     var showScannerSheet by remember { mutableStateOf(false) }
+    var showNearbySheet by remember { mutableStateOf(false) }
+    var showConnectChoiceSheet by remember { mutableStateOf(false) }
     var scannerTorch by remember { mutableStateOf(false) }
     var showQrSheet by remember { mutableStateOf(false) }
     var showSendPickerSheet by remember { mutableStateOf(false) }
     var showPasteCodeDialog by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
+    var showSetPinDialog by remember { mutableStateOf(false) }
+
     var pastedCodeInput by remember { mutableStateOf("") }
     var renameInput by remember(deviceName) { mutableStateOf(deviceName) }
+    var pinSetupInput by remember(securityPin) { mutableStateOf(securityPin) }
+    var senderPinInput by remember(pendingPinRequest) { mutableStateOf("") }
 
     var pendingAutoSend by remember { mutableStateOf(false) }
     var pendingAutoFolderUri by remember { mutableStateOf<Uri?>(null) }
@@ -161,7 +179,7 @@ fun ZincDropApp() {
         }
     }
 
-    // Hide the QR sheet as soon as an incoming transfer prompt or payload arrives.
+    // Hide the QR sheet cleanly when an incoming transfer prompt or payload arrives.
     LaunchedEffect(pendingOffer, engineProgress.active) {
         if (pendingOffer != null || (engineProgress.isHosting && engineProgress.active)) {
             showQrSheet = false
@@ -214,20 +232,20 @@ fun ZincDropApp() {
         }
     }
 
-    // Trigger queued send or folder sync automatically when pairing settles.
+    // Auto-start queued send as soon as pairing finishes (QR OR Nearby Device tap).
     LaunchedEffect(p2pState) {
         val state = p2pState
         if (pendingAutoSend && state is P2pState.Connected) {
             pendingAutoSend = false
-            val key = activeSessionKey ?: activeQrPayload?.sessionKey
-            if (key != null) {
-                launchQueuedSend(state.groupOwnerIp, key)
-            }
+            val key = activeSessionKey ?: activeQrPayload?.sessionKey ?: ByteArray(0)
+            launchQueuedSend(state.groupOwnerIp, key)
         }
     }
 
     BackHandler(
         enabled = activePermissionRequest != null ||
+            showNearbySheet ||
+            showConnectChoiceSheet ||
             showScannerSheet ||
             showQrSheet ||
             showSendPickerSheet ||
@@ -235,6 +253,11 @@ fun ZincDropApp() {
     ) {
         when {
             activePermissionRequest != null -> activePermissionRequest = null
+            showConnectChoiceSheet -> showConnectChoiceSheet = false
+            showNearbySheet -> {
+                showNearbySheet = false
+                p2pController.stopNearbyDiscovery()
+            }
             showSendPickerSheet -> showSendPickerSheet = false
             showScannerSheet -> {
                 scannerTorch = false
@@ -341,7 +364,7 @@ fun ZincDropApp() {
     fun startReceiveFlow() {
         requirePermissions(
             title = "Ready to Receive?",
-            subtitle = "Allow direct Wi-Fi access so nearby phones can pair without a router or internet.",
+            subtitle = "Allow direct Wi-Fi access so nearby phones can discover or scan you with no internet.",
         ) {
             if (p2pState is P2pState.GroupReady && activeQrPayload != null && engineProgress.isHosting) {
                 showQrSheet = true
@@ -351,7 +374,11 @@ fun ZincDropApp() {
             activeQrPayload = payload
             activeSessionKey = payload.sessionKey
             showQrSheet = true
-            p2pController.createReceiverGroup(payload)
+            p2pController.createReceiverGroup(
+                payload = payload,
+                deviceName = deviceName,
+                pinRequired = pinEnabled && securityPin.length >= 4,
+            )
             if (!engineProgress.isHosting) {
                 scope.launch {
                     engineBridge.hostReceivingSession(
@@ -374,8 +401,24 @@ fun ZincDropApp() {
             if (engineProgress.isHosting) {
                 engineBridge.cancel()
             }
+            showConnectChoiceSheet = false
             scannerTorch = false
             showScannerSheet = true
+        }
+    }
+
+    fun startNearbySearchFlow() {
+        requirePermissions(
+            title = "Find Nearby Devices",
+            subtitle = "Allow direct Wi-Fi access to discover nearby ZincDrop phones without scanning a QR code.",
+            includeCamera = false,
+        ) {
+            if (engineProgress.isHosting) {
+                engineBridge.cancel()
+            }
+            showConnectChoiceSheet = false
+            showNearbySheet = true
+            p2pController.startNearbyDiscovery()
         }
     }
 
@@ -394,133 +437,176 @@ fun ZincDropApp() {
     }
 
     fun triggerSendOrPair() {
-        val key = activeSessionKey ?: activeQrPayload?.sessionKey
         val connected = p2pState as? P2pState.Connected
         when {
-            connected != null && key != null && (selectedFiles.isNotEmpty() || selectedFolderUri != null) ->
+            connected != null && (selectedFiles.isNotEmpty() || selectedFolderUri != null) -> {
+                val key = activeSessionKey ?: activeQrPayload?.sessionKey ?: ByteArray(0)
                 launchQueuedSend(connected.groupOwnerIp, key)
+            }
             selectedFiles.isNotEmpty() || selectedFolderUri != null -> {
                 pendingAutoSend = true
-                startScanFlow()
+                showConnectChoiceSheet = true
             }
             else -> showSendPickerSheet = true
         }
     }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(ZincPalette.Canvas)
-            .statusBarsPadding(),
+            .background(ZincPalette.Canvas),
     ) {
-        TopNavigationBar(
-            title = when (currentTab) {
-                ZincTab.Share -> "ZincDrop"
-                ZincTab.History -> "History"
-                ZincTab.Settings -> "Settings"
-            },
-            p2pState = p2pState,
-            isHosting = engineProgress.isHosting,
-        )
+        MinimalStarfieldBackground(modifier = Modifier.fillMaxSize())
 
-        AnimatedContent(
-            targetState = currentTab,
-            transitionSpec = {
-                fadeIn(tween(180)) togetherWith fadeOut(tween(120))
-            },
-            modifier = Modifier.weight(1f),
-            label = "tabContent",
-        ) { tab ->
-            when (tab) {
-                ZincTab.Share -> ShareScreen(
-                    deviceName = deviceName,
-                    p2pState = p2pState,
-                    engineProgress = engineProgress,
-                    selectedFiles = selectedFiles,
-                    selectedFolderUri = selectedFolderUri,
-                    onSendClick = ::triggerSendOrPair,
-                    onReceiveClick = ::startReceiveFlow,
-                    onPickMedia = {
-                        mediaPickerLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                        )
-                    },
-                    onPickFiles = { filePickerLauncher.launch(arrayOf("*/*")) },
-                    onPickFolder = { folderPickerLauncher.launch(null) },
-                    onRemoveFile = { file -> selectedFiles = selectedFiles.filterNot { it.uri == file.uri } },
-                    onClearFiles = {
-                        selectedFiles = emptyList()
-                        selectedFolderUri = null
-                    },
-                    onSyncFolder = {
-                        val key = activeSessionKey ?: activeQrPayload?.sessionKey
-                        val folder = selectedFolderUri
-                        if (key != null && folder != null && p2pState is P2pState.Connected) {
-                            launchQueuedSend(resolvePeerIp(p2pState), key)
-                        } else {
-                            pendingAutoSend = true
-                            pendingAutoFolderUri = folder
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding(),
+        ) {
+            TopNavigationBar(
+                title = when (currentTab) {
+                    ZincTab.Share -> "ZincDrop"
+                    ZincTab.History -> "History"
+                    ZincTab.Settings -> "Settings"
+                },
+                p2pState = p2pState,
+                isHosting = engineProgress.isHosting,
+            )
+
+            AnimatedContent(
+                targetState = currentTab,
+                transitionSpec = {
+                    fadeIn(tween(180)) togetherWith fadeOut(tween(120))
+                },
+                modifier = Modifier.weight(1f),
+                label = "tabContent",
+            ) { tab ->
+                when (tab) {
+                    ZincTab.Share -> ShareScreen(
+                        deviceName = deviceName,
+                        pinEnabled = pinEnabled && securityPin.length >= 4,
+                        p2pState = p2pState,
+                        engineProgress = engineProgress,
+                        selectedFiles = selectedFiles,
+                        selectedFolderUri = selectedFolderUri,
+                        onSendClick = ::triggerSendOrPair,
+                        onReceiveClick = ::startReceiveFlow,
+                        onSearchNearbyClick = {
+                            if (selectedFiles.isNotEmpty() || selectedFolderUri != null) {
+                                pendingAutoSend = true
+                            }
+                            startNearbySearchFlow()
+                        },
+                        onScanQrClick = {
+                            if (selectedFiles.isNotEmpty() || selectedFolderUri != null) {
+                                pendingAutoSend = true
+                            }
                             startScanFlow()
-                        }
-                    },
-                    onCancelTransfer = { engineBridge.cancel() },
-                    onDismissProgress = { engineBridge.clearStatus() },
-                    onOpenLastSaved = { item ->
-                        TransferHistoryStore.openHistoryItem(context, item)
-                    },
-                    onDisconnect = {
-                        engineBridge.cancel()
-                        showQrSheet = false
-                        activeQrPayload = null
-                        activeSessionKey = null
-                        p2pController.disconnect()
-                    },
-                    onShowQr = {
-                        if (activeQrPayload != null) {
-                            showQrSheet = true
-                        }
-                    },
-                )
-
-                ZincTab.History -> HistoryScreen(
-                    items = historyItems,
-                    onOpenItem = { item -> TransferHistoryStore.openHistoryItem(context, item) },
-                    onClear = { historyStore.clearHistory() },
-                )
-
-                ZincTab.Settings -> SettingsScreen(
-                    deviceName = deviceName,
-                    turboMode = turboMode,
-                    permissionRefresh = permissionRefresh,
-                    onEditDeviceName = {
-                        renameInput = deviceName
-                        showRenameDialog = true
-                    },
-                    onTurboModeChange = { historyStore.setTurboMode(it) },
-                    onRequestPermission = { spec ->
-                        if (PermissionHelper.isGranted(context, spec.permission)) {
-                            openAppSettings()
-                        } else {
-                            activePermissionRequest = PermissionRequestContext(
-                                title = spec.title,
-                                subtitle = spec.rationale,
-                                permissions = listOf(spec),
-                                deniedPreviously = deniedAnyPermission,
-                                onGranted = { permissionRefresh++ },
+                        },
+                        onPickMedia = {
+                            mediaPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                             )
-                        }
-                    },
-                )
-            }
-        }
+                        },
+                        onPickFiles = { filePickerLauncher.launch(arrayOf("*/*")) },
+                        onPickFolder = { folderPickerLauncher.launch(null) },
+                        onRemoveFile = { file -> selectedFiles = selectedFiles.filterNot { it.uri == file.uri } },
+                        onClearFiles = {
+                            selectedFiles = emptyList()
+                            selectedFolderUri = null
+                            pendingAutoFolderUri = null
+                            pendingAutoSend = false
+                        },
+                        onSyncFolder = {
+                            val folder = selectedFolderUri
+                            if (folder != null && p2pState is P2pState.Connected) {
+                                val key = activeSessionKey ?: activeQrPayload?.sessionKey ?: ByteArray(0)
+                                launchQueuedSend(resolvePeerIp(p2pState), key)
+                            } else {
+                                pendingAutoSend = true
+                                pendingAutoFolderUri = folder
+                                showConnectChoiceSheet = true
+                            }
+                        },
+                        onCancelTransfer = { engineBridge.cancel() },
+                        onDismissProgress = { engineBridge.clearStatus() },
+                        onOpenLastSaved = { item ->
+                            TransferHistoryStore.openHistoryItem(context, item)
+                        },
+                        onDisconnect = {
+                            pendingAutoSend = false
+                            pendingAutoFolderUri = null
+                            engineBridge.cancel()
+                            showQrSheet = false
+                            activeQrPayload = null
+                            activeSessionKey = null
+                            p2pController.disconnect()
+                        },
+                        onShowQr = {
+                            if (activeQrPayload != null) {
+                                showQrSheet = true
+                            }
+                        },
+                    )
 
-        AppleTabBar(
-            items = ZincTab.entries,
-            selected = currentTab,
-            iconFor = { it.icon },
-            labelFor = { it.label },
-            onSelect = { currentTab = it },
-        )
+                    ZincTab.History -> HistoryScreen(
+                        items = historyItems,
+                        onOpenItem = { item -> TransferHistoryStore.openHistoryItem(context, item) },
+                        onClear = { historyStore.clearHistory() },
+                    )
+
+                    ZincTab.Settings -> SettingsScreen(
+                        deviceName = deviceName,
+                        turboMode = turboMode,
+                        pinEnabled = pinEnabled,
+                        hasPin = securityPin.length >= 4,
+                        permissionRefresh = permissionRefresh,
+                        onEditDeviceName = {
+                            renameInput = deviceName
+                            showRenameDialog = true
+                        },
+                        onTurboModeChange = { historyStore.setTurboMode(it) },
+                        onPinToggle = { enabled ->
+                            if (enabled && securityPin.length < 4) {
+                                pinSetupInput = ""
+                                showSetPinDialog = true
+                            } else {
+                                historyStore.setSecurityPin(securityPin, enabled)
+                                p2pController.updateAdvertisingMetadata(
+                                    deviceName,
+                                    enabled && securityPin.length >= 4,
+                                )
+                            }
+                        },
+                        onEditPin = {
+                            pinSetupInput = securityPin
+                            showSetPinDialog = true
+                        },
+                        onRequestPermission = { spec ->
+                            if (PermissionHelper.isGranted(context, spec.permission)) {
+                                openAppSettings()
+                            } else {
+                                activePermissionRequest = PermissionRequestContext(
+                                    title = spec.title,
+                                    subtitle = spec.rationale,
+                                    permissions = listOf(spec),
+                                    deniedPreviously = deniedAnyPermission,
+                                    onGranted = { permissionRefresh++ },
+                                )
+                            }
+                        },
+                    )
+                }
+            }
+
+            AppleTabBar(
+                items = ZincTab.entries,
+                selected = currentTab,
+                iconFor = { it.icon },
+                labelFor = { it.label },
+                onSelect = { currentTab = it },
+            )
+        }
     }
 
     // Just-in-time permission bottom sheet
@@ -554,7 +640,7 @@ fun ZincDropApp() {
             ) {
                 Text("Choose What to Send", style = MaterialTheme.typography.headlineMedium)
                 Text(
-                    "Select photos, documents, or scan the receiver's QR code first.",
+                    "Select files or connect directly to a receiver nearby or via QR.",
                     style = MaterialTheme.typography.bodySmall,
                     color = ZincPalette.LabelSecondary,
                 )
@@ -583,27 +669,200 @@ fun ZincDropApp() {
                         label = "Folder",
                         leadingIcon = ZincIcons.Folder,
                         showChevron = true,
+                        showDivider = p2pState !is P2pState.Connected,
                         onClick = {
                             showSendPickerSheet = false
                             folderPickerLauncher.launch(null)
                         },
                     )
+                    if (p2pState !is P2pState.Connected) {
+                        GroupedRow(
+                            label = "Search Nearby Devices (No QR)",
+                            leadingIcon = ZincIcons.Wifi,
+                            showChevron = true,
+                            onClick = {
+                                showSendPickerSheet = false
+                                startNearbySearchFlow()
+                            },
+                        )
+                        GroupedRow(
+                            label = "Scan Receiver QR Code",
+                            leadingIcon = ZincIcons.Bolt,
+                            showChevron = true,
+                            showDivider = false,
+                            onClick = {
+                                showSendPickerSheet = false
+                                startScanFlow()
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // Two-option connection sheet (Nearby Device Search OR QR Scan)
+    if (showConnectChoiceSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showConnectChoiceSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = ZincPalette.Surface,
+            contentColor = ZincPalette.LabelPrimary,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp)
+                    .padding(bottom = 24.dp)
+                    .navigationBarsPadding(),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Text("Connect to Receiver", style = MaterialTheme.typography.headlineMedium)
+                Text(
+                    "Choose how to connect. Ask the other phone to tap Receive first.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ZincPalette.LabelSecondary,
+                )
+                MonochromeCard(cornerRadius = 16.dp, backgroundColor = ZincPalette.SurfaceElevated) {
                     GroupedRow(
-                        label = "Scan Receiver QR First",
+                        label = "Search Nearby Devices",
+                        subtitle = "Find by device name without scanning a QR code",
                         leadingIcon = ZincIcons.Wifi,
                         showChevron = true,
+                        onClick = { startNearbySearchFlow() },
+                    )
+                    GroupedRow(
+                        label = "Scan QR Code",
+                        subtitle = "Fast instant camera pairing",
+                        leadingIcon = ZincIcons.Bolt,
+                        showChevron = true,
                         showDivider = false,
-                        onClick = {
-                            showSendPickerSheet = false
-                            startScanFlow()
-                        },
+                        onClick = { startScanFlow() },
                     )
                 }
             }
         }
     }
 
-    // QR hosting sheet — stays resilient and keeps live credentials synced
+    // Nearby devices discovery sheet (no QR required)
+    if (showNearbySheet) {
+        ModalBottomSheet(
+            onDismissRequest = {
+                showNearbySheet = false
+                p2pController.stopNearbyDiscovery()
+            },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = ZincPalette.Surface,
+            contentColor = ZincPalette.LabelPrimary,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp)
+                    .padding(bottom = 24.dp)
+                    .navigationBarsPadding(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("Nearby Devices", style = MaterialTheme.typography.headlineMedium)
+                    TextButton(onClick = { p2pController.startNearbyDiscovery() }) {
+                        Text("Refresh", color = Color.White)
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = if (isDiscovering) {
+                        "Ask the receiver to tap Receive on their phone. Tap a name below to connect."
+                    } else {
+                        "Discovery paused."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ZincPalette.LabelSecondary,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+
+                if (nearbyPeers.isEmpty()) {
+                    MonochromeCard(
+                        cornerRadius = 16.dp,
+                        backgroundColor = ZincPalette.SurfaceElevated,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 28.dp, horizontal = 16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            MonochromeRadar(
+                                active = isDiscovering,
+                                centerIcon = ZincIcons.Wifi,
+                                modifier = Modifier.size(96.dp),
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Text(
+                                "Searching nearby phones...",
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                "Make sure Wi-Fi is on and the receiver is hosting.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = ZincPalette.LabelSecondary,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                } else {
+                    MonochromeCard(
+                        cornerRadius = 16.dp,
+                        backgroundColor = ZincPalette.SurfaceElevated,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        nearbyPeers.forEachIndexed { idx, peer ->
+                            GroupedRow(
+                                label = peer.deviceName,
+                                subtitle = if (peer.pinRequired) "Tap to connect · PIN required" else "Tap to connect",
+                                value = "Connect",
+                                valueColor = Color.White,
+                                leadingIcon = if (peer.pinRequired) ZincIcons.Lock else ZincIcons.Wifi,
+                                showChevron = true,
+                                showDivider = idx < nearbyPeers.lastIndex,
+                                onClick = {
+                                    showNearbySheet = false
+                                    activeSessionKey = ByteArray(0) // Signals X25519 ECDH in Rust
+                                    activeQrPayload = null
+                                    if (selectedFiles.isNotEmpty() || selectedFolderUri != null) {
+                                        pendingAutoSend = true
+                                    }
+                                    p2pController.connectToNearbyPeer(peer)
+                                },
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                TextButton(
+                    onClick = {
+                        showNearbySheet = false
+                        p2pController.stopNearbyDiscovery()
+                        startScanFlow()
+                    }
+                ) {
+                    Text("Scan QR Code Instead", color = ZincPalette.LabelSecondary)
+                }
+            }
+        }
+    }
+
+    // QR hosting sheet
     if (showQrSheet && activeQrPayload != null) {
         val readyPayload = (p2pState as? P2pState.GroupReady)?.payload ?: activeQrPayload!!
         val encodedPayload = readyPayload.encodeToQr()
@@ -612,7 +871,7 @@ fun ZincDropApp() {
         }
         val statusText = when (val s = p2pState) {
             is P2pState.CreatingGroup -> "Starting ${s.bandLabel} Wi-Fi Direct..."
-            is P2pState.GroupReady -> "${s.bandLabel} Direct Ready · Scan from sender"
+            is P2pState.GroupReady -> "Visible nearby as $deviceName · ${s.bandLabel} Ready"
             is P2pState.Error -> s.message
             else -> "Preparing Wi-Fi Direct..."
         }
@@ -639,7 +898,33 @@ fun ZincDropApp() {
                     color = if (p2pState is P2pState.Error) ZincPalette.StatusRed else ZincPalette.LabelSecondary,
                     textAlign = TextAlign.Center,
                 )
-                Spacer(modifier = Modifier.height(20.dp))
+                if (pinEnabled && securityPin.length >= 4) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Surface(
+                        shape = CircleShape,
+                        color = ZincPalette.SurfaceElevated,
+                        border = BorderStroke(0.5.dp, ZincPalette.Hairline),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                ZincIcons.Lock,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Security PIN: $securityPin",
+                                style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                                color = Color.White,
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(18.dp))
                 Surface(
                     color = Color.White,
                     shape = RoundedCornerShape(22.dp),
@@ -649,10 +934,10 @@ fun ZincDropApp() {
                         contentDescription = "Pairing QR Code",
                         modifier = Modifier
                             .padding(16.dp)
-                            .size(220.dp),
+                            .size(216.dp),
                     )
                 }
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
                 TextButton(
                     onClick = {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -666,7 +951,7 @@ fun ZincDropApp() {
                         color = ZincPalette.LabelSecondary,
                     )
                 }
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(12.dp))
                 if (p2pState is P2pState.Error) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -687,7 +972,13 @@ fun ZincDropApp() {
                         MonochromeActionButton(
                             text = "Retry",
                             primary = true,
-                            onClick = { p2pController.createReceiverGroup(readyPayload) },
+                            onClick = {
+                                p2pController.createReceiverGroup(
+                                    readyPayload,
+                                    deviceName,
+                                    pinEnabled && securityPin.length >= 4,
+                                )
+                            },
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -720,7 +1011,7 @@ fun ZincDropApp() {
         }
     }
 
-    // QR scanner sheet with Torch + Paste Pairing Code fallback
+    // QR scanner sheet with Torch + Paste Code fallback
     if (showScannerSheet) {
         ModalBottomSheet(
             onDismissRequest = {
@@ -786,19 +1077,33 @@ fun ZincDropApp() {
                     style = MaterialTheme.typography.bodySmall,
                     color = ZincPalette.LabelSecondary,
                 )
-                TextButton(
-                    onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        val clipText = cm?.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
-                        if (clipText.isNotBlank() && applyPairingCode(clipText)) {
-                            Toast.makeText(context, "Connecting with pairing code...", Toast.LENGTH_SHORT).show()
-                        } else {
-                            pastedCodeInput = clipText
-                            showPasteCodeDialog = true
-                        }
-                    }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
                 ) {
-                    Text("Enter or Paste Code", color = ZincPalette.LabelPrimary)
+                    TextButton(
+                        onClick = {
+                            scannerTorch = false
+                            showScannerSheet = false
+                            startNearbySearchFlow()
+                        }
+                    ) {
+                        Text("Search Nearby", color = ZincPalette.LabelSecondary)
+                    }
+                    TextButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            val clipText = cm?.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                            if (clipText.isNotBlank() && applyPairingCode(clipText)) {
+                                Toast.makeText(context, "Connecting with pairing code...", Toast.LENGTH_SHORT).show()
+                            } else {
+                                pastedCodeInput = clipText
+                                showPasteCodeDialog = true
+                            }
+                        }
+                    ) {
+                        Text("Enter Code", color = ZincPalette.LabelPrimary)
+                    }
                 }
             }
         }
@@ -869,6 +1174,10 @@ fun ZincDropApp() {
                 TextButton(
                     onClick = {
                         historyStore.setDeviceName(renameInput)
+                        p2pController.updateAdvertisingMetadata(
+                            historyStore.deviceName.value,
+                            pinEnabled && securityPin.length >= 4,
+                        )
                         showRenameDialog = false
                     }
                 ) {
@@ -877,6 +1186,116 @@ fun ZincDropApp() {
             },
             dismissButton = {
                 TextButton(onClick = { showRenameDialog = false }) {
+                    Text("Cancel", color = ZincPalette.LabelSecondary)
+                }
+            },
+        )
+    }
+
+    // Configure optional receiver Security PIN (Settings)
+    if (showSetPinDialog) {
+        AlertDialog(
+            onDismissRequest = { showSetPinDialog = false },
+            containerColor = ZincPalette.SurfaceElevated,
+            titleContentColor = ZincPalette.LabelPrimary,
+            textContentColor = ZincPalette.LabelSecondary,
+            title = { Text("Security PIN") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Senders must enter this 4 to 6 digit PIN before you receive any file prompt.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedTextField(
+                        value = pinSetupInput,
+                        onValueChange = { raw ->
+                            pinSetupInput = raw.filter { it.isDigit() }.take(6)
+                        },
+                        label = { Text("4 to 6 digits") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Color.White,
+                            unfocusedBorderColor = ZincPalette.Hairline,
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White,
+                        ),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = pinSetupInput.length >= 4,
+                    onClick = {
+                        historyStore.setSecurityPin(pinSetupInput, enabled = true)
+                        p2pController.updateAdvertisingMetadata(deviceName, pinRequired = true)
+                        showSetPinDialog = false
+                    },
+                ) {
+                    Text(
+                        "Enable PIN",
+                        color = if (pinSetupInput.length >= 4) Color.White else ZincPalette.LabelTertiary,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSetPinDialog = false }) {
+                    Text("Cancel", color = ZincPalette.LabelSecondary)
+                }
+            },
+        )
+    }
+
+    // Sender runtime prompt when receiver enforces a Security PIN
+    pendingPinRequest?.let {
+        AlertDialog(
+            onDismissRequest = { engineBridge.submitPin(null) },
+            containerColor = ZincPalette.SurfaceElevated,
+            titleContentColor = ZincPalette.LabelPrimary,
+            textContentColor = ZincPalette.LabelSecondary,
+            title = { Text("Enter Receiver PIN") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "This receiver is PIN protected. Enter the PIN shown on their screen.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedTextField(
+                        value = senderPinInput,
+                        onValueChange = { raw ->
+                            senderPinInput = raw.filter { it.isDigit() }.take(6)
+                        },
+                        label = { Text("Security PIN") },
+                        singleLine = true,
+                        visualTransformation = VisualTransformation { text ->
+                            TransformedText(
+                                AnnotatedString("•".repeat(text.length)),
+                                OffsetMapping.Identity,
+                            )
+                        },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Color.White,
+                            unfocusedBorderColor = ZincPalette.Hairline,
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White,
+                        ),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = senderPinInput.length >= 4,
+                    onClick = { engineBridge.submitPin(senderPinInput) },
+                ) {
+                    Text(
+                        "Verify & Send",
+                        color = if (senderPinInput.length >= 4) Color.White else ZincPalette.LabelTertiary,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { engineBridge.submitPin(null) }) {
                     Text("Cancel", color = ZincPalette.LabelSecondary)
                 }
             },
@@ -1012,12 +1431,15 @@ private fun TopNavigationBar(
 @Composable
 private fun ShareScreen(
     deviceName: String,
+    pinEnabled: Boolean,
     p2pState: P2pState,
     engineProgress: EngineProgress,
     selectedFiles: List<SelectedFile>,
     selectedFolderUri: Uri?,
     onSendClick: () -> Unit,
     onReceiveClick: () -> Unit,
+    onSearchNearbyClick: () -> Unit,
+    onScanQrClick: () -> Unit,
     onPickMedia: () -> Unit,
     onPickFiles: () -> Unit,
     onPickFolder: () -> Unit,
@@ -1053,7 +1475,7 @@ private fun ShareScreen(
             MonochromeRadar(
                 active = radarActive,
                 centerIcon = ZincIcons.Wifi,
-                modifier = Modifier.size(156.dp),
+                modifier = Modifier.size(152.dp),
             )
             Spacer(modifier = Modifier.height(14.dp))
             Text(
@@ -1061,8 +1483,8 @@ private fun ShareScreen(
                     is P2pState.Idle -> "Ready to Share"
                     is P2pState.CreatingGroup -> "Starting ${p2pState.bandLabel} Link"
                     is P2pState.GroupReady -> "Ready to Receive"
-                    is P2pState.Connecting -> "Connecting to Receiver"
-                    is P2pState.Connected -> "Connected & Ready"
+                    is P2pState.Connecting -> "Connecting to ${p2pState.networkName}"
+                    is P2pState.Connected -> "Connected to ${p2pState.networkName}"
                     is P2pState.Error -> "Connection Issue"
                 },
                 style = MaterialTheme.typography.headlineMedium,
@@ -1073,15 +1495,24 @@ private fun ShareScreen(
             Text(
                 text = when (p2pState) {
                     is P2pState.Connected -> "Paired directly · Send as many files as you want"
-                    is P2pState.GroupReady -> "${p2pState.bandLabel} Direct · Staying online for transfers"
+                    is P2pState.GroupReady -> {
+                        val pinNote = if (pinEnabled) " · PIN Active" else ""
+                        "Visible as $deviceName$pinNote · Staying online"
+                    }
                     is P2pState.Error -> p2pState.message
-                    else -> "$deviceName · Fast direct sharing without internet"
+                    else -> "$deviceName · Search nearby or scan QR"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = if (p2pState is P2pState.Error) ZincPalette.StatusRed else ZincPalette.LabelSecondary,
                 textAlign = TextAlign.Center,
             )
-            if (p2pState is P2pState.Connected || p2pState is P2pState.GroupReady || engineProgress.isHosting) {
+            if (p2pState is P2pState.Connected ||
+                p2pState is P2pState.GroupReady ||
+                p2pState is P2pState.Connecting ||
+                p2pState is P2pState.CreatingGroup ||
+                p2pState is P2pState.Error ||
+                engineProgress.isHosting
+            ) {
                 Spacer(modifier = Modifier.height(4.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (p2pState is P2pState.GroupReady) {
@@ -1091,8 +1522,13 @@ private fun ShareScreen(
                     }
                     TextButton(onClick = onDisconnect) {
                         Text(
-                            if (engineProgress.isHosting) "Stop Hosting" else "Disconnect",
-                            color = ZincPalette.StatusRed,
+                            text = when {
+                                engineProgress.isHosting -> "Stop Hosting"
+                                p2pState is P2pState.Connecting || p2pState is P2pState.CreatingGroup -> "Cancel"
+                                p2pState is P2pState.Error -> "Dismiss"
+                                else -> "Disconnect"
+                            },
+                            color = if (p2pState is P2pState.Error) ZincPalette.LabelSecondary else ZincPalette.StatusRed,
                         )
                     }
                 }
@@ -1107,7 +1543,7 @@ private fun ShareScreen(
             MonochromeActionButton(
                 text = when {
                     selectedFiles.isNotEmpty() && p2pState is P2pState.Connected -> "Send Now"
-                    selectedFiles.isNotEmpty() -> "Scan & Send"
+                    selectedFiles.isNotEmpty() -> "Pair & Send"
                     else -> "Send"
                 },
                 icon = ZincIcons.ArrowUp,
@@ -1124,6 +1560,59 @@ private fun ShareScreen(
                 onClick = onReceiveClick,
                 modifier = Modifier.weight(1f),
             )
+        }
+
+        // Direct 2-option connection row when not already paired
+        if (p2pState !is P2pState.Connected && p2pState !is P2pState.GroupReady) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Surface(
+                    onClick = onSearchNearbyClick,
+                    shape = RoundedCornerShape(14.dp),
+                    color = ZincPalette.Surface,
+                    border = BorderStroke(0.5.dp, ZincPalette.Hairline),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(
+                            ZincIcons.Wifi,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Search Nearby", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+                Surface(
+                    onClick = onScanQrClick,
+                    shape = RoundedCornerShape(14.dp),
+                    color = ZincPalette.Surface,
+                    border = BorderStroke(0.5.dp, ZincPalette.Hairline),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(
+                            ZincIcons.Bolt,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Scan QR", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
         }
 
         // Live transfer progress card
@@ -1220,7 +1709,7 @@ private fun ShareScreen(
             )
         }
 
-        // Expandable selected files queue with remove action per item
+        // Expandable selected files queue
         AnimatedVisibility(
             visible = selectedFiles.isNotEmpty() || selectedFolderUri != null,
             enter = fadeIn() + expandVertically(),
@@ -1307,7 +1796,7 @@ private fun ShareScreen(
                         Text("Clear", color = ZincPalette.LabelSecondary)
                     }
                     MonochromeActionButton(
-                        text = if (p2pState is P2pState.Connected) "Send Now" else "Scan QR & Send",
+                        text = if (p2pState is P2pState.Connected) "Send Now" else "Connect & Send",
                         primary = true,
                         enabled = !engineProgress.active,
                         onClick = onSendClick,
@@ -1428,9 +1917,13 @@ private fun HistoryScreen(
 private fun SettingsScreen(
     deviceName: String,
     turboMode: Boolean,
+    pinEnabled: Boolean,
+    hasPin: Boolean,
     permissionRefresh: Int,
     onEditDeviceName: () -> Unit,
     onTurboModeChange: (Boolean) -> Unit,
+    onPinToggle: (Boolean) -> Unit,
+    onEditPin: () -> Unit,
     onRequestPermission: (com.example.zincdrop.permissions.PermissionSpec) -> Unit,
 ) {
     val context = LocalContext.current
@@ -1456,6 +1949,57 @@ private fun SettingsScreen(
                 label = "Save Location",
                 value = "Downloads/ZincDrop",
                 leadingIcon = ZincIcons.Folder,
+                showDivider = false,
+            )
+        }
+
+        GroupedSection(
+            title = "Security",
+            footer = "When PIN protection is on, senders must enter your PIN before connecting or sending files.",
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(ZincIcons.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column {
+                        Text("Require Security PIN", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            if (pinEnabled && hasPin) "PIN check active for transfers" else "Optional extra verification",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = ZincPalette.LabelSecondary,
+                        )
+                    }
+                }
+                Switch(
+                    checked = pinEnabled && hasPin,
+                    onCheckedChange = onPinToggle,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.Black,
+                        checkedTrackColor = Color.White,
+                        uncheckedThumbColor = ZincPalette.LabelSecondary,
+                        uncheckedTrackColor = ZincPalette.SurfaceMuted,
+                    ),
+                )
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = ZincPalette.Hairline)
+            GroupedRow(
+                label = if (hasPin) "Change Transfer PIN" else "Set Transfer PIN",
+                value = if (hasPin) "••••" else "None",
+                leadingIcon = ZincIcons.Shield,
+                showChevron = true,
+                onClick = onEditPin,
+            )
+            GroupedRow(
+                label = "Encryption & Integrity",
+                value = "Always On",
+                valueColor = ZincPalette.StatusGreen,
+                leadingIcon = ZincIcons.CheckCircle,
                 showDivider = false,
             )
         }
@@ -1494,14 +2038,6 @@ private fun SettingsScreen(
                     ),
                 )
             }
-            HorizontalDivider(thickness = 0.5.dp, color = ZincPalette.Hairline)
-            GroupedRow(
-                label = "Encryption & Integrity",
-                value = "Always On",
-                valueColor = ZincPalette.StatusGreen,
-                leadingIcon = ZincIcons.Shield,
-                showDivider = false,
-            )
         }
 
         GroupedSection(

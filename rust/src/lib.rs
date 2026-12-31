@@ -62,6 +62,11 @@ pub trait ReceiveConsentProvider: Send + Sync {
     fn request_accept(&self, files: Vec<IncomingFileOffer>) -> Vec<AcceptedFileFd>;
 }
 
+#[uniffi::export(callback_interface)]
+pub trait PinInputProvider: Send + Sync {
+    fn request_pin(&self) -> Option<String>;
+}
+
 #[uniffi::export]
 pub fn engine_info() -> EngineInfo {
     EngineInfo {
@@ -253,6 +258,7 @@ impl ReceiveSession {
         streams: u8,
         chunk_size_bytes: u32,
         state_dir: String,
+        required_pin: Option<String>,
         consent: Box<dyn ReceiveConsentProvider>,
         listener: Box<dyn TransferListener>,
     ) -> Result<TransferSummary, ZincError> {
@@ -260,13 +266,14 @@ impl ReceiveSession {
         let cb = Arc::new(move |sent, total, mbps| {
             listener.on_progress(sent, total, mbps);
         });
-        runtime().block_on(transfer::receive_files_with_listener(
+        runtime().block_on(transfer::receive_files_with_listener_auth(
             self.listener.clone(),
             session_key,
             free_space_bytes,
             streams,
             chunk_size_bytes,
             state_dir,
+            required_pin,
             cancel,
             notify,
             move |offers| consent.request_accept(offers),
@@ -287,6 +294,7 @@ pub fn send_files_with_fds(
     streams: u8,
     chunk_size_bytes: u32,
     state_dir: String,
+    pin_provider: Box<dyn PinInputProvider>,
     listener: Box<dyn TransferListener>,
 ) -> Result<TransferSummary, ZincError> {
     let addr: SocketAddr =
@@ -305,10 +313,13 @@ pub fn send_files_with_fds(
         .filter(|s| !s.is_empty());
 
     let (cancel, notify) = reset_cancel_signals();
+    let pin_arc: Arc<dyn PinInputProvider> = Arc::from(pin_provider);
+    let pin_cb: Arc<dyn Fn() -> Option<String> + Send + Sync> =
+        Arc::new(move || pin_arc.request_pin());
     let cb = Arc::new(move |sent, total, mbps| {
         listener.on_progress(sent, total, mbps);
     });
-    runtime().block_on(transfer::send_files_bound(
+    runtime().block_on(transfer::send_files_with_auth(
         addr,
         parsed_local_ip,
         clean_iface,
@@ -319,6 +330,7 @@ pub fn send_files_with_fds(
         state_dir,
         cancel,
         notify,
+        Some(pin_cb),
         cb,
     ))
 }
@@ -714,6 +726,143 @@ mod tests {
         }
 
         receiver.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn x25519_transfer_without_qr_and_pin_security() {
+        let listener = Arc::new(create_tuned_listener("127.0.0.1:0".parse().unwrap()).unwrap());
+        let addr = listener.local_addr().unwrap();
+
+        let tmp_dir = std::env::temp_dir().join("zincdrop_test_ecdh_pin");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let state_dir = tmp_dir.join("state").to_string_lossy().to_string();
+
+        let src = tmp_dir.join("secret.bin");
+        let data: Vec<u8> = (0..650_000).map(|i| (i % 239) as u8).collect();
+        std::fs::write(&src, &data).unwrap();
+        let dst = tmp_dir.join("secret_out.bin");
+
+        // 1. Wrong PIN must fail cleanly with InvalidPin before any file consent/write happens.
+        let listener_bad = listener.clone();
+        let state_bad = state_dir.clone();
+        let dst_bad = dst.clone();
+        let recv_bad = tokio::spawn(async move {
+            transfer::receive_files_with_listener_auth(
+                listener_bad,
+                vec![0u8; 32],
+                500 * 1024 * 1024,
+                2,
+                1024 * 1024,
+                state_bad,
+                Some("4829".to_string()),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(Notify::new()),
+                move |_| {
+                    let f = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(&dst_bad)
+                        .unwrap();
+                    vec![AcceptedFileFd {
+                        file_index: 0,
+                        fd: f.into_raw_fd(),
+                    }]
+                },
+                Arc::new(|_, _, _| {}),
+            )
+            .await
+        });
+
+        let f_bad = std::fs::File::open(&src).unwrap();
+        let err = transfer::send_files_with_auth(
+            addr,
+            None,
+            None,
+            Vec::new(), // Empty key => Nearby ECDH mode
+            vec![OutgoingFileFd {
+                fd: f_bad.into_raw_fd(),
+                relative_path: "secret.bin".into(),
+                size: data.len() as u64,
+            }],
+            2,
+            1024 * 1024,
+            state_dir.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+            Some(Arc::new(|| Some("0000".to_string()))),
+            Arc::new(|_, _, _| {}),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ZincError::InvalidPin));
+        assert!(matches!(
+            recv_bad.await.unwrap(),
+            Err(ZincError::InvalidPin)
+        ));
+
+        // 2. Correct PIN with empty session key (X25519) succeeds and matches BLAKE3.
+        let listener_ok = listener.clone();
+        let state_ok = state_dir.clone();
+        let dst_ok = dst.clone();
+        let recv_ok = tokio::spawn(async move {
+            transfer::receive_files_with_listener_auth(
+                listener_ok,
+                vec![0u8; 32],
+                500 * 1024 * 1024,
+                2,
+                1024 * 1024,
+                state_ok,
+                Some("4829".to_string()),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(Notify::new()),
+                move |_| {
+                    let f = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(&dst_ok)
+                        .unwrap();
+                    vec![AcceptedFileFd {
+                        file_index: 0,
+                        fd: f.into_raw_fd(),
+                    }]
+                },
+                Arc::new(|_, _, _| {}),
+            )
+            .await
+            .unwrap()
+        });
+
+        let f_ok = std::fs::File::open(&src).unwrap();
+        let summary = transfer::send_files_with_auth(
+            addr,
+            None,
+            None,
+            Vec::new(),
+            vec![OutgoingFileFd {
+                fd: f_ok.into_raw_fd(),
+                relative_path: "secret.bin".into(),
+                size: data.len() as u64,
+            }],
+            2,
+            1024 * 1024,
+            state_dir,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+            Some(Arc::new(|| Some("4829".to_string()))),
+            Arc::new(|_, _, _| {}),
+        )
+        .await
+        .unwrap();
+
+        let r_sum = recv_ok.await.unwrap();
+        assert!(summary.verified && r_sum.verified);
+        assert_eq!(std::fs::read(&dst).unwrap(), data);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
