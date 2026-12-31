@@ -11,9 +11,10 @@ use crate::protocol::PROTOCOL_VERSION;
 use crate::socket::create_tuned_listener;
 use crate::speed_test::SpeedTestResult;
 use crate::transfer::{AcceptedFileFd, IncomingFileOffer, OutgoingFileFd, TransferSummary};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 uniffi::setup_scaffolding!();
@@ -223,11 +224,64 @@ pub fn run_loopback_speed_test(
     })
 }
 
+#[derive(uniffi::Object)]
+pub struct ReceiveSession {
+    listener: Arc<TcpListener>,
+}
+
+#[uniffi::export]
+impl ReceiveSession {
+    #[uniffi::constructor]
+    pub fn bind(bind_addr: String, port: u16) -> Result<Self, ZincError> {
+        let addr: SocketAddr =
+            format!("{bind_addr}:{port}")
+                .parse()
+                .map_err(|_| ZincError::InvalidArgument {
+                    reason: format!("invalid bind address: {bind_addr}:{port}"),
+                })?;
+        let listener = runtime().block_on(async move { create_tuned_listener(addr) })?;
+        Ok(Self {
+            listener: Arc::new(listener),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept_next(
+        &self,
+        session_key: Vec<u8>,
+        free_space_bytes: u64,
+        streams: u8,
+        chunk_size_bytes: u32,
+        state_dir: String,
+        consent: Box<dyn ReceiveConsentProvider>,
+        listener: Box<dyn TransferListener>,
+    ) -> Result<TransferSummary, ZincError> {
+        let (cancel, notify) = reset_cancel_signals();
+        let cb = Arc::new(move |sent, total, mbps| {
+            listener.on_progress(sent, total, mbps);
+        });
+        runtime().block_on(transfer::receive_files_with_listener(
+            self.listener.clone(),
+            session_key,
+            free_space_bytes,
+            streams,
+            chunk_size_bytes,
+            state_dir,
+            cancel,
+            notify,
+            move |offers| consent.request_accept(offers),
+            cb,
+        ))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[uniffi::export]
 pub fn send_files_with_fds(
     peer_addr: String,
     port: u16,
+    local_bind_ip: Option<String>,
+    local_bind_iface: Option<String>,
     session_key: Vec<u8>,
     files: Vec<OutgoingFileFd>,
     streams: u8,
@@ -241,12 +295,23 @@ pub fn send_files_with_fds(
             .map_err(|_| ZincError::InvalidArgument {
                 reason: format!("invalid peer address: {peer_addr}:{port}"),
             })?;
+    let parsed_local_ip: Option<IpAddr> = local_bind_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<IpAddr>().ok());
+    let clean_iface = local_bind_iface
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let (cancel, notify) = reset_cancel_signals();
     let cb = Arc::new(move |sent, total, mbps| {
         listener.on_progress(sent, total, mbps);
     });
-    runtime().block_on(transfer::send_files(
+    runtime().block_on(transfer::send_files_bound(
         addr,
+        parsed_local_ip,
+        clean_iface,
         session_key,
         files,
         streams,
@@ -414,7 +479,7 @@ mod tests {
     #[tokio::test]
     async fn multi_stream_file_transfer_mixed_sizes_verified() {
         let key = crypto::generate_session_key().unwrap();
-        let listener = create_tuned_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = Arc::new(create_tuned_listener("127.0.0.1:0".parse().unwrap()).unwrap());
         let addr = listener.local_addr().unwrap();
 
         let tmp_dir = std::env::temp_dir().join("zincdrop_test_tx");
@@ -561,5 +626,94 @@ mod tests {
             .expect("server must abort immediately on cancel")
             .unwrap();
         assert!(matches!(res, Err(ZincError::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn persistent_listener_receives_multiple_back_to_back_transfers() {
+        let key = crypto::generate_session_key().unwrap();
+        let listener = Arc::new(create_tuned_listener("127.0.0.1:0".parse().unwrap()).unwrap());
+        let addr = listener.local_addr().unwrap();
+
+        let tmp_dir = std::env::temp_dir().join("zincdrop_test_multi_tx");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let state_dir = tmp_dir.join("state").to_string_lossy().to_string();
+
+        let listener_r = listener.clone();
+        let key_r = key.clone();
+        let state_r = state_dir.clone();
+        let tmp_r = tmp_dir.clone();
+
+        let receiver = tokio::spawn(async move {
+            for round in 0..2 {
+                let dst = tmp_r.join(format!("recv_{round}.bin"));
+                let dst_c = dst.clone();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let notify = Arc::new(Notify::new());
+                let res = transfer::receive_files_with_listener(
+                    listener_r.clone(),
+                    key_r.clone(),
+                    500 * 1024 * 1024,
+                    2,
+                    1024 * 1024,
+                    state_r.clone(),
+                    cancel,
+                    notify,
+                    move |_| {
+                        let f = std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .open(&dst_c)
+                            .unwrap();
+                        vec![AcceptedFileFd {
+                            file_index: 0,
+                            fd: f.into_raw_fd(),
+                        }]
+                    },
+                    Arc::new(|_, _, _| {}),
+                )
+                .await
+                .unwrap();
+                assert!(res.verified);
+            }
+        });
+
+        for round in 0..2 {
+            let src = tmp_dir.join(format!("src_{round}.bin"));
+            let data: Vec<u8> = (0..1_200_000)
+                .map(|i| ((i + round * 17) % 241) as u8)
+                .collect();
+            std::fs::write(&src, &data).unwrap();
+            let f = std::fs::File::open(&src).unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let notify = Arc::new(Notify::new());
+            let summary = transfer::send_files(
+                addr,
+                key.clone(),
+                vec![OutgoingFileFd {
+                    fd: f.into_raw_fd(),
+                    relative_path: format!("file_{round}.bin"),
+                    size: data.len() as u64,
+                }],
+                2,
+                1024 * 1024,
+                state_dir.clone(),
+                cancel,
+                notify,
+                Arc::new(|_, _, _| {}),
+            )
+            .await
+            .unwrap();
+            assert!(summary.verified);
+            assert_eq!(
+                std::fs::read(tmp_dir.join(format!("recv_{round}.bin"))).unwrap(),
+                data
+            );
+        }
+
+        receiver.await.unwrap();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

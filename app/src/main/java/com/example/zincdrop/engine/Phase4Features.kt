@@ -5,23 +5,6 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import uniffi.zincdrop_core.sanitizeFileName
 
-data class StreamBenchmarkResult(
-    val streams: Int,
-    val mbPerSec: Double,
-    val durationMs: Long,
-    val chunkSizeMb: Int,
-    val encrypted: Boolean,
-)
-
-data class PeerTarget(
-    val id: String,
-    val name: String,
-    val ip: String,
-    val port: Int,
-    val sessionKey: ByteArray,
-    val status: String = "Ready",
-)
-
 data class FolderFileEntry(
     val uri: Uri,
     val relativePath: String,

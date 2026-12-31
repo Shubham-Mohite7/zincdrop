@@ -1,6 +1,7 @@
 package com.example.zincdrop.ui
 
 import android.util.Size
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -12,7 +13,11 @@ import androidx.camera.view.PreviewView
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
@@ -30,12 +35,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 @Composable
 fun QrScannerView(
     modifier: Modifier = Modifier,
+    torchEnabled: Boolean = false,
     acceptQr: (String) -> Boolean = { true },
     onQrDetected: (String) -> Unit,
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val executor = remember { Executors.newSingleThreadExecutor() }
     val decodedOnce = remember { AtomicBoolean(false) }
+    var boundCamera by remember { mutableStateOf<Camera?>(null) }
     val reader = remember {
         MultiFormatReader().apply {
             setHints(
@@ -47,8 +54,15 @@ fun QrScannerView(
         }
     }
 
+    LaunchedEffect(boundCamera, torchEnabled) {
+        boundCamera?.cameraControl?.enableTorch(torchEnabled)
+    }
+
     DisposableEffect(Unit) {
-        onDispose { executor.shutdown() }
+        onDispose {
+            runCatching { boundCamera?.cameraControl?.enableTorch(false) }
+            executor.shutdown()
+        }
     }
 
     AndroidView(
@@ -89,12 +103,14 @@ fun QrScannerView(
                     }
                 try {
                     cameraProvider.unbindAll()
-                    cameraProvider.bindToLifecycle(
+                    val cam = cameraProvider.bindToLifecycle(
                         lifecycleOwner,
                         CameraSelector.DEFAULT_BACK_CAMERA,
                         preview,
                         analysis,
                     )
+                    cam.cameraControl.enableTorch(torchEnabled)
+                    boundCamera = cam
                 } catch (_: Exception) {
                 }
             }, ContextCompat.getMainExecutor(ctx))

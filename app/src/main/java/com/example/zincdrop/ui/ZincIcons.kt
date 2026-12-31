@@ -225,4 +225,41 @@ object ZincIcons {
             }
         }
     }
+
+    val History: ImageVector by lazy {
+        icon("History") {
+            strokePath {
+                moveTo(4f, 12f)
+                arcToRelative(8f, 8f, 0f, true, true, 2.3f, 5.6f)
+                moveTo(4f, 7.8f); lineTo(4f, 12f); lineTo(8.2f, 12f)
+                moveTo(12f, 8f); lineTo(12f, 12.2f); lineTo(15f, 14f)
+            }
+        }
+    }
+
+    val Photo: ImageVector by lazy {
+        icon("Photo") {
+            strokePath {
+                moveTo(4f, 5.5f); lineTo(20f, 5.5f); lineTo(20f, 18.5f); lineTo(4f, 18.5f); close()
+                moveTo(4.5f, 15.8f); lineTo(9.5f, 11.2f); lineTo(14f, 15.2f)
+                lineTo(16.5f, 12.8f); lineTo(19.5f, 15.8f)
+            }
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(15.2f, 8.6f)
+                arcToRelative(1.2f, 1.2f, 0f, true, true, 0f, 2.4f)
+                arcToRelative(1.2f, 1.2f, 0f, true, true, 0f, -2.4f)
+            }
+        }
+    }
+
+    val Flashlight: ImageVector by lazy {
+        icon("Flashlight") {
+            strokePath {
+                moveTo(8f, 3.5f); lineTo(16f, 3.5f); lineTo(16f, 7.2f)
+                lineTo(14f, 10f); lineTo(14f, 20.5f); lineTo(10f, 20.5f)
+                lineTo(10f, 10f); lineTo(8f, 7.2f); close()
+                moveTo(12f, 12.5f); lineTo(12f, 15f)
+            }
+        }
+    }
 }
